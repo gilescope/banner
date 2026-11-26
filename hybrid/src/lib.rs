@@ -277,6 +277,217 @@ pub fn end_label(buf: &mut [u8], waiting: u64) -> usize {
     out.len
 }
 
+/// Colour and glyph of a message.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Level {
+    /// Done.
+    #[default]
+    Ok,
+    /// Needs attention soon.
+    Warn,
+    /// Blocked or failed.
+    Err,
+    /// Still going.
+    Run,
+}
+
+impl Level {
+    /// The level named on the command line.
+    pub fn parse(name: &[u8]) -> Option<Level> {
+        match name {
+            b"ok" => Some(Level::Ok),
+            b"warn" => Some(Level::Warn),
+            b"err" => Some(Level::Err),
+            b"run" => Some(Level::Run),
+            _ => None,
+        }
+    }
+
+    /// The byte that opens a request line.
+    pub fn wire(self) -> u8 {
+        match self {
+            Level::Ok => b'o',
+            Level::Warn => b'w',
+            Level::Err => b'e',
+            Level::Run => b'r',
+        }
+    }
+
+    /// The level a request line opens with.
+    pub fn from_wire(byte: u8) -> Option<Level> {
+        match byte {
+            b'o' => Some(Level::Ok),
+            b'w' => Some(Level::Warn),
+            b'e' => Some(Level::Err),
+            b'r' => Some(Level::Run),
+            _ => None,
+        }
+    }
+
+    /// 0 to 3, for tables indexed by level.
+    pub fn index(self) -> usize {
+        match self {
+            Level::Ok => 0,
+            Level::Warn => 1,
+            Level::Err => 2,
+            Level::Run => 3,
+        }
+    }
+
+    /// Glyph and label always travel with the colour: never colour alone.
+    pub fn tag(self) -> &'static str {
+        match self {
+            Level::Ok => "◈ OK",
+            Level::Warn => "⚠\u{fe0e} WARN", // the text glyph, never the emoji
+            Level::Err => "✗ ERR",
+            Level::Run => "⟳ RUN",
+        }
+    }
+}
+
+/// Why a command line was not a message to send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CliError<'a> {
+    /// `-h` / `--help`.
+    Help,
+    /// `-V` / `--version`.
+    Version,
+    /// An option nobody knows.
+    Unexpected(&'a [u8]),
+    /// An option that takes a value was the last argument.
+    NoValue(&'a [u8]),
+    /// `--level` with something other than ok, warn, err, run.
+    BadLevel(&'a [u8]),
+    /// No words at all.
+    NoMessage,
+}
+
+/// A parsed command line. The message itself is in the buffer given to [`parse_say`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Say<'a> {
+    /// `-l` / `--level`, else ok.
+    pub level: Level,
+    /// `-f` / `--from`, if given.
+    pub from: Option<&'a [u8]>,
+    /// Bytes of message written.
+    pub len: usize,
+}
+
+/// The longest message taken from the command line, in bytes; the rest is dropped.
+const RAW_CAP: usize = 65000;
+
+/// Reads options and joins the remaining words with spaces into `raw`.
+///
+/// Everything after `--` is text, and so is a lone `-`.
+pub fn parse_say<'a>(args: impl IntoIterator<Item = &'a [u8]>, raw: &mut [u8]) -> Result<Say<'a>, CliError<'a>> {
+    let cap = if raw.len() < RAW_CAP { raw.len() } else { RAW_CAP };
+    let mut out = Out {
+        buf: raw.get_mut(..cap).unwrap_or(&mut []),
+        len: 0,
+    };
+    let (mut level, mut from, mut text_only) = (Level::Ok, None, false);
+    let mut args = args.into_iter();
+    let parse_level = |name| Level::parse(name).ok_or(CliError::BadLevel(name));
+    while let Some(arg) = args.next() {
+        if text_only || arg.len() < 2 || !arg.starts_with(b"-") {
+            if out.len > 0 {
+                out.push(b' ');
+            }
+            out.extend(arg);
+            continue;
+        }
+        match arg {
+            b"--" => text_only = true,
+            b"-h" | b"--help" => return Err(CliError::Help),
+            b"-V" | b"--version" => return Err(CliError::Version),
+            b"-l" | b"--level" => level = parse_level(args.next().ok_or(CliError::NoValue(arg))?)?,
+            b"-f" | b"--from" => from = Some(args.next().ok_or(CliError::NoValue(arg))?),
+            _ => {
+                if let Some(name) = arg.strip_prefix(b"--level=") {
+                    level = parse_level(name)?;
+                } else if let Some(name) = arg.strip_prefix(b"--from=") {
+                    from = Some(name);
+                } else {
+                    return Err(CliError::Unexpected(arg));
+                }
+            }
+        }
+    }
+    if out.len == 0 {
+        return Err(CliError::NoMessage);
+    }
+    Ok(Say {
+        level,
+        from,
+        len: out.len,
+    })
+}
+
+/// Characters of source kept: who is speaking.
+pub const MAX_SOURCE_CHARS: usize = 32;
+/// Longest message shown, in characters; the rest is cut with an ellipsis.
+pub const MAX_CHARS: usize = 400;
+/// Splits source from text on the wire: a control character, so sanitised text never holds it.
+const UNIT_SEPARATOR: u8 = 0x1f;
+
+/// Writes one request line - `<level> source 0x1F text \n`, both parts sanitised - and
+/// returns its length. `line` needs `source.len() + raw.len() + 9` bytes.
+pub fn build_line(level: Level, source: &[u8], raw: &[u8], line: &mut [u8]) -> usize {
+    let Some((first, rest)) = line.split_first_mut() else {
+        return 0;
+    };
+    *first = level.wire();
+    let n = clean(source.get(..4096).unwrap_or(source), rest, MAX_SOURCE_CHARS);
+    let Some((separator, rest)) = rest.get_mut(n..).and_then(<[u8]>::split_first_mut) else {
+        return 0;
+    };
+    *separator = UNIT_SEPARATOR;
+    let m = clean(raw, rest, MAX_CHARS);
+    let Some(end) = rest.get_mut(m) else { return 0 };
+    *end = b'\n';
+    n + m + 3
+}
+
+/// One line off the socket, split but not yet sanitised.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request<'a> {
+    /// `Q`: stop the daemon.
+    Quit,
+    /// `<o|w|e|r> source 0x1F text`.
+    Show {
+        /// Colour and glyph.
+        level: Level,
+        /// Who is speaking.
+        source: &'a [u8],
+        /// The message.
+        text: &'a [u8],
+    },
+    /// Anything else.
+    Malformed,
+}
+
+/// Splits a request line (without its newline).
+pub fn parse_request(line: &[u8]) -> Request<'_> {
+    match line {
+        b"Q" => Request::Quit,
+        [first, rest @ ..] => {
+            let split = rest.iter().position(|&b| b == UNIT_SEPARATOR);
+            match (Level::from_wire(*first), split) {
+                (Some(level), Some(at)) => {
+                    let (source, text) = rest.split_at_checked(at).unwrap_or((rest, &[]));
+                    Request::Show {
+                        level,
+                        source,
+                        text: text.get(1..).unwrap_or(&[]),
+                    }
+                }
+                _ => Request::Malformed,
+            }
+        }
+        [] => Request::Malformed,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,6 +530,85 @@ mod tests {
 
     fn near(leg: Leg, from: f64, to: f64, secs: f64) -> bool {
         (leg.from - from).abs() < 1e-9 && (leg.to - to).abs() < 1e-9 && (leg.secs - secs).abs() < 1e-9
+    }
+
+    fn say<'a>(args: &[&'a str], raw: &mut [u8]) -> Result<Say<'a>, CliError<'a>> {
+        parse_say(args.iter().map(|a| a.as_bytes()), raw)
+    }
+
+    #[test]
+    fn options_are_read_and_words_are_joined() {
+        let mut raw = [0u8; 64];
+        let got = say(&["-l", "warn", "--from=me", "CI", "red"], &mut raw).unwrap();
+        assert_eq!(
+            (got.level, got.from, &raw[..got.len]),
+            (Level::Warn, Some(&b"me"[..]), &b"CI red"[..])
+        );
+        let got = say(&["--level=err", "-f", "x", "--", "-l", "-"], &mut raw).unwrap();
+        assert_eq!(
+            (got.level, got.from, &raw[..got.len]),
+            (Level::Err, Some(&b"x"[..]), &b"-l -"[..])
+        );
+        let got = say(&["-", "alone"], &mut raw).unwrap();
+        assert_eq!(&raw[..got.len], b"- alone");
+    }
+
+    #[test]
+    fn bad_command_lines_say_what_is_wrong() {
+        let mut raw = [0u8; 64];
+        assert_eq!(say(&[], &mut raw), Err(CliError::NoMessage));
+        assert_eq!(say(&["-l", "ok"], &mut raw), Err(CliError::NoMessage));
+        assert_eq!(say(&["hi", "-l"], &mut raw), Err(CliError::NoValue(b"-l")));
+        assert_eq!(say(&["-l", "nope", "hi"], &mut raw), Err(CliError::BadLevel(b"nope")));
+        assert_eq!(say(&["--bogus", "hi"], &mut raw), Err(CliError::Unexpected(b"--bogus")));
+        assert_eq!(say(&["hi", "--help", "--bogus"], &mut raw), Err(CliError::Help));
+        assert_eq!(say(&["-V"], &mut raw), Err(CliError::Version));
+    }
+
+    #[test]
+    fn a_request_line_round_trips_sanitised() {
+        let mut line = [0u8; 128];
+        let n = build_line(Level::Warn, b" fix\tsync ", b"CI  red\n", &mut line);
+        assert_eq!(&line[..n], b"wfix sync\x1fCI red\n");
+        let want = Request::Show {
+            level: Level::Warn,
+            source: b"fix sync",
+            text: b"CI red",
+        };
+        assert_eq!(parse_request(&line[..n - 1]), want);
+    }
+
+    #[test]
+    fn only_well_formed_request_lines_are_taken() {
+        assert_eq!(parse_request(b"Q"), Request::Quit);
+        assert_eq!(
+            parse_request(b"o\x1f"),
+            Request::Show {
+                level: Level::Ok,
+                source: b"",
+                text: b""
+            }
+        );
+        for bad in [&b""[..], b"QQ", b"x a\x1fb", b"o no separator", b"{\"Show\":1}"] {
+            assert_eq!(parse_request(bad), Request::Malformed, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn levels_round_trip_over_the_wire_and_the_command_line() {
+        for (i, (level, name)) in [
+            (Level::Ok, "ok"),
+            (Level::Warn, "warn"),
+            (Level::Err, "err"),
+            (Level::Run, "run"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(Level::parse(name.as_bytes()), Some(level));
+            assert_eq!(Level::from_wire(level.wire()), Some(level));
+            assert_eq!(level.index(), i);
+        }
     }
 
     #[test]

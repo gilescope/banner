@@ -121,20 +121,45 @@ What it does not: `global_asm!` is opaque. Nothing checks register use, the call
 convention, the stack or a single memory access. Those checks belong to `asm!` and naked
 functions with typed signatures, which need `unsafe` at every call.
 
+### Fourth way: Rust with the assembly inline
+
+`hybrid/` moves into Rust everything Rust can say, with behaviour unchanged: its `snap`
+PNG is byte-identical to the assembly's. Same socket and wire format as `asm/`, so the
+two are interchangeable.
+
+```sh
+cargo build --release --manifest-path hybrid/Cargo.toml    # hybrid/target/release/banner
+cargo test --manifest-path hybrid/Cargo.toml --lib
+```
+
+| Part                 | What it is now                                                            |
+| -------------------- | ------------------------------------------------------------------------- |
+| `src/lib.rs`         | the logic, in safe Rust that forbids `unsafe`, has tests and cannot panic |
+| `src/sys.rs`         | every system and framework call, as a typed `extern` declaration          |
+| `src/objc.rs`        | Objective-C sends: inline `asm!`, one `bl _objc_msgSend` each             |
+| `cli` `daemon` `gpu` | the same routines as `asm/`, in the same order, as `unsafe fn`            |
+
+The sends stay assembly because `objc_msgSend` has no one C prototype. Each `msg!` names
+the registers its operands travel in, so rustc places the arguments, keeps its own values
+clear of everything the call clobbers, and reads the result from x0 or d0-d3 - the
+register bookkeeping that was done by eye in `asm/`. No std, no allocator, no unwinding,
+no formatting code: `opt-level = "s"` lands within 12% of the hand-written machine code.
+
 ### Measurements
 
 M3 Max, one run each, a short message:
 
-| Metric                                      | Rust    | asm    | asm in Rust |
-| ------------------------------------------- | ------- | ------ | ----------- |
-| Binary                                      | 26.1 MB | 151 kB | 143 kB      |
-| Daemon cold start to strip on screen        | 603 ms  | 98 ms  | 93 ms       |
-| Client, daemon warm (median of 3)           | 8.1 ms  | 6.1 ms | 6.2 ms      |
-| Daemon physical footprint, after 4 messages | 32 MB   | 17 MB  | 18 MB       |
-| CPU per message (slope over 3)              | 0.35 s  | 0.01 s | 0.01 s      |
-| CPU fixed, per daemon start                 | 0.18 s  | 0.06 s | 0.05 s      |
+| Metric                                      | Rust    | asm     | asm in Rust | Rust + inline asm |
+| ------------------------------------------- | ------- | ------- | ----------- | ----------------- |
+| Binary                                      | 26.1 MB | 151 kB  | 143 kB      | 139 kB            |
+| Machine code (`__text`)                     | -       | 15.0 kB | 15.0 kB     | 16.8 kB           |
+| Daemon cold start to strip on screen        | 444 ms  | 88 ms   | 93 ms       | 93 ms             |
+| Client, daemon warm (median of 3)           | 8.3 ms  | 6.0 ms  | 6.6 ms      | 7.9 ms            |
+| Daemon physical footprint, after 4 messages | 32 MB   | 17 MB   | 17 MB       | 16 MB             |
+| CPU per message (slope over 3)              | 0.32 s  | 0.01 s  | 0.01 s      | 0.01 s            |
+| CPU fixed, per daemon start                 | 0.15 s  | 0.06 s  | 0.05 s      | 0.06 s            |
 
-- The two assembly builds run the same instructions; their differences are noise.
+- The assembly-backed builds do the same work; their differences are noise.
 - CPU per message was 0.15 s while the daemon drew every frame itself (tag `asm-baseline`).
   `ps` resolves 0.01 s, so 0.01 s means "at the floor".
 - Footprint is what only this process costs. Resident size (43 MB asm, 60 MB Rust) also
