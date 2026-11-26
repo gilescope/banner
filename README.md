@@ -58,6 +58,54 @@ banner preview --snap ok.png --scene ok --at 2        # headless render; scenes:
 
 Tests drive the real view headlessly (click a link, click the strip) through `rune::Runtime`.
 
+## Assembly port
+
+`asm/` is the same program hand-written in AArch64 assembly for Apple Silicon: no Rust, no
+Rune, no crates. AppKit, CoreText and Metal are called directly through `objc_msgSend`.
+
+```sh
+make -C asm            # asm/build/banner
+make -C asm test       # the pure logic, driven from C through the C ABI
+make -C asm install    # replaces ~/.cargo/bin/banner
+asm/build/banner snap out.png -l warn "CI red"    # headless render, same pipeline as the screen
+```
+
+Needs Xcode's Metal toolchain (`xcrun metal`) and macOS 14.
+
+| File          | What                                                                |
+| ------------- | ------------------------------------------------------------------- |
+| `msg.s`       | sanitise, split links, plan the scroll - pure, no calls out         |
+| `cli.s`       | `main`, options, the client, starting the daemon                    |
+| `daemon.s`    | panel, a view class built at run time, socket thread, the playhead  |
+| `gpu.s`       | CoreText rasterises three labels into one atlas; Metal draws        |
+| `strip.metal` | the whole strip as one fragment shader over one quad                |
+| `objc.s`      | selector and class slots, resolved once at start                    |
+| `state.s`     | every global and layout constant                                    |
+
+The GPU half is Metal Shading Language, compiled at build time and embedded: Apple publishes
+no instruction set for its GPUs, so Metal is the lowest door there is. It is shaped for a
+tile-based deferred renderer - one opaque full-target quad, a don't-care load, no blending
+state - and while a message rests the display link is parked, so nothing runs on CPU or GPU.
+
+Differences from the Rust build:
+
+- Its own socket, `banner-asm.sock`, and a simpler wire format (`<level> source 0x1F text`),
+  so the two daemons can run side by side and never read each other's requests.
+- `banner snap OUT.png ...` replaces `banner preview`.
+- A message with no visible text is dropped, not shown as an empty strip.
+- The strip fades out over 0.35 s in the shader, with the tag still showing.
+
+Measured on an M3 Max, one run each, a short message (`asm/` first):
+
+| Metric                               | asm    | Rust    |
+| ------------------------------------ | ------ | ------- |
+| Binary                               | 148 kB | 26.1 MB |
+| Daemon cold start to strip on screen | 108 ms | 512 ms  |
+| Client, daemon warm (median of 3)    | 6.8 ms | 10.0 ms |
+| Daemon resident memory               | 43 MB  | 60 MB   |
+| CPU per message (slope over 3)       | 0.15 s | 0.39 s  |
+| CPU fixed, per daemon start          | 0.06 s | 0.17 s  |
+
 ## Limits
 
 - macOS only so far. Rune's overlay also runs on X11, Windows and wlroots Wayland, but
