@@ -366,8 +366,8 @@ _msg_line:
     ENTER
     sub sp, sp, #16
     LG x19, g_now
-    add x0, x19, #160
-    ldr w1, [x19, #16]
+    add x0, x19, #N_TEXT
+    ldr w1, [x19, #N_TEXT_LEN]
     LA x2, g_segs
     mov x3, #2048
     LA x4, g_segbuf
@@ -497,20 +497,20 @@ _atlas_build:
     LDD d8, g_scale
 
     add x20, sp, #72                // tag: "<mark> LEVEL // source"
-    ldr w8, [x19, #8]
+    ldr w8, [x19, #N_LEVEL]
     LA x9, tag_tbl
     ldr x1, [x9, x8, lsl #3]
     mov x0, x20
     mov x2, #160
     bl _strlcpy
-    ldr w8, [x19, #12]
+    ldr w8, [x19, #N_SOURCE_LEN]
     cbz w8, 1f
     mov x0, x20
     LA x1, L_slashes
     mov x2, #160
     bl _strlcat
     mov x0, x20
-    add x1, x19, #24
+    add x1, x19, #N_SOURCE
     mov x2, #160
     bl _strlcat
 1:  mov x0, x20
@@ -518,7 +518,7 @@ _atlas_build:
     mov x1, x0
     mov x0, x20
     LG x2, g_font_tag
-    ldr w8, [x19, #8]
+    ldr w8, [x19, #N_LEVEL]
     LA x9, g_col_onaccent
     ldr x3, [x9, x8, lsl #3]
     LDD d0, K_TAG_KERN
@@ -541,7 +541,7 @@ _atlas_build:
     mov x1, x0
     add x0, sp, #72
     LG x2, g_font_tag
-    ldr w8, [x19, #8]
+    ldr w8, [x19, #N_LEVEL]
     LA x9, g_col_accent
     ldr x3, [x9, x8, lsl #3]
     LDD d0, K_TAG_KERN
@@ -845,11 +845,11 @@ _snap_main:
     STD d0, g_scale
 
     mov x0, #1
-    mov x1, #1768
+    mov x1, #N_SIZE
     bl _calloc
     mov x20, x0
     LG x8, g_level
-    str w8, [x20, #8]
+    str w8, [x20, #N_LEVEL]
     SG x8, g_curlevel, x9
     bl _default_source
     mov x21, x0
@@ -861,9 +861,9 @@ _snap_main:
     LA x2, g_line
     mov x3, #32
     bl _banner_clean
-    str w0, [x20, #12]
+    str w0, [x20, #N_SOURCE_LEN]
     mov x2, x0
-    add x0, x20, #24
+    add x0, x20, #N_SOURCE
     LA x1, g_line
     bl _memcpy
     LA x0, g_raw
@@ -871,9 +871,9 @@ _snap_main:
     LA x2, g_line
     mov x3, #400
     bl _banner_clean
-    str w0, [x20, #16]
+    str w0, [x20, #N_TEXT_LEN]
     mov x2, x0
-    add x0, x20, #160
+    add x0, x20, #N_TEXT
     LA x1, g_line
     bl _memcpy
     SG x20, g_now, x9

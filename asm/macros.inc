@@ -81,3 +81,14 @@
     mov \wreg, #0x0100
     movk \wreg, #0x0800, lsl #16
 .endm
+
+// A queued message: one calloc'd node. source and text are sanitised, NUL-terminated UTF-8.
+// The Rust-hosted build (../asm-rs) drops these lines and derives the same names from a
+// #[repr(C)] struct, so there the compiler keeps the offsets, not a person.
+.set N_NEXT, 0
+.set N_LEVEL, 8
+.set N_SOURCE_LEN, 12
+.set N_TEXT_LEN, 16
+.set N_SOURCE, 24
+.set N_TEXT, 160
+.set N_SIZE, 1768

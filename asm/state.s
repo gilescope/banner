@@ -3,8 +3,7 @@
 
 .include "macros.inc"
 
-// A queued message: { next:8, level:4, source_len:4, text_len:4, pad:4, source:136, text:1608 }
-// = 1768 bytes, calloc'd. source and text are sanitised, NUL-terminated UTF-8.
+// The queued-message node's layout is in macros.inc (N_*).
 
 BSS g_sockpath, 1024
 BSS g_logpath, 1024

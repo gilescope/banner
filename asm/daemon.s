@@ -29,6 +29,8 @@ L_e_long:     .asciz "ignored a request longer than 8191 bytes"
 L_e_bad:      .asciz "ignored malformed request (expected Q, or <o|w|e|r> source 0x1F text, as UTF-8)"
 L_e_blank:    .asciz "ignored a message with no visible text"
 L_e_url:      .asciz "refused to open a link that is not a valid URL"
+L_i_click:    .asciz "dismissed by a click"
+L_i_open:     .asciz "opened a link by a click"
 
 .text
 
@@ -421,18 +423,18 @@ _process_line:
     bl _utf8_ok
     cbz w0, Ll_bad
     mov x0, #1
-    mov x1, #1768
+    mov x1, #N_SIZE
     bl _calloc
     mov x27, x0
-    str w21, [x27, #8]
+    str w21, [x27, #N_LEVEL]
     mov x0, x23
     mov x1, x24
     LA x2, g_scratch
     mov x3, #32
     bl _banner_clean
-    str w0, [x27, #12]
+    str w0, [x27, #N_SOURCE_LEN]
     mov x2, x0
-    add x0, x27, #24
+    add x0, x27, #N_SOURCE
     LA x1, g_scratch
     bl _memcpy
     mov x0, x25
@@ -441,9 +443,9 @@ _process_line:
     mov x3, #400
     bl _banner_clean
     cbz x0, Ll_blank
-    str w0, [x27, #16]
+    str w0, [x27, #N_TEXT_LEN]
     mov x2, x0
-    add x0, x27, #160
+    add x0, x27, #N_TEXT
     LA x1, g_scratch
     bl _memcpy
     GOT x0, __dispatch_main_q
@@ -673,16 +675,16 @@ _start_next:
     cbnz x19, 1f
     mov w0, #0
     LEAVE
-1:  ldr x8, [x19]
+1:  ldr x8, [x19, #N_NEXT]
     SG x8, g_head, x9
     cbnz x8, 2f
     SG xzr, g_tail, x9
-2:  str xzr, [x19]
+2:  str xzr, [x19, #N_NEXT]
     LG x8, g_qlen
     sub x8, x8, #1
     SG x8, g_qlen, x9
     SG x19, g_now, x9
-    ldr w8, [x19, #8]
+    ldr w8, [x19, #N_LEVEL]
     SG x8, g_curlevel, x9
     bl _atlas_build
     LDD d0, g_text_w
@@ -824,11 +826,19 @@ _view_mouse_down:
     b.ge 2f
     ldp x0, x1, [x20, #16]
     bl _open_url
+    LA x0, L_i_open
+    LA x1, L_empty
+    LA x2, L_empty
+    bl _log3
     b Lc_out
 2:  add x20, x20, #32
     sub x19, x19, #1
     b 1b
 Lc_dismiss:
+    LA x0, L_i_click                // in the log, so a message that vanished early can be told
+    LA x1, L_empty                  // from one that was cut short by a bug
+    LA x2, L_empty
+    bl _log3
     LG x0, g_now
     bl _free
     SG xzr, g_now, x9

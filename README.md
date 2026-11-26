@@ -101,19 +101,44 @@ Differences from the Rust build:
 - The strip fades out over 0.35 s with the tag still showing.
 - `banner quit` returns only once the daemon has gone.
 
-Measured on an M3 Max, one run each, a short message:
+### Third way: the assembly inside Rust
 
-| Metric                               | asm     | Rust    |
-| ------------------------------------ | ------- | ------- |
-| Binary                               | 150 kB  | 26.1 MB |
-| Daemon cold start to strip on screen | 100 ms  | 512 ms  |
-| Client, daemon warm (median of 3)    | 7.5 ms  | 10.0 ms |
-| Daemon resident memory               | 43 MB   | 60 MB   |
-| CPU per message (slope over 3)       | 0.007 s | 0.39 s  |
-| CPU fixed, per daemon start          | 0.06 s  | 0.17 s  |
+`asm-rs/` is the same assembly embedded in a `#![no_std]`, `#![no_main]`, `panic = "abort"`
+crate with `global_asm!`. No Rust code runs: `main` is still the assembly's. No `unsafe`.
 
-CPU per message was 0.15 s while the daemon drew every frame itself (tag `asm-baseline`).
-`ps` resolves 0.01 s, so 0.007 s is "at the floor", not a third digit.
+```sh
+cargo build --release --manifest-path asm-rs/Cargo.toml    # asm-rs/target/release/banner
+```
+
+What Rust adds, all at build time:
+
+- The queued-message record is a `#[repr(C)]` struct, and the offsets the assembly indexes
+  it with come from `offset_of!` - the compiler keeps the layout, not a person.
+- rustc assembles the code, so a typo fails `cargo build`; `cargo` replaces the Makefile.
+- The linker dead-strips, which is the whole size difference.
+
+What it does not: `global_asm!` is opaque. Nothing checks register use, the calling
+convention, the stack or a single memory access. Those checks belong to `asm!` and naked
+functions with typed signatures, which need `unsafe` at every call.
+
+### Measurements
+
+M3 Max, one run each, a short message:
+
+| Metric                                      | Rust    | asm    | asm in Rust |
+| ------------------------------------------- | ------- | ------ | ----------- |
+| Binary                                      | 26.1 MB | 151 kB | 143 kB      |
+| Daemon cold start to strip on screen        | 603 ms  | 98 ms  | 93 ms       |
+| Client, daemon warm (median of 3)           | 8.1 ms  | 6.1 ms | 6.2 ms      |
+| Daemon physical footprint, after 4 messages | 32 MB   | 17 MB  | 18 MB       |
+| CPU per message (slope over 3)              | 0.35 s  | 0.01 s | 0.01 s      |
+| CPU fixed, per daemon start                 | 0.18 s  | 0.06 s | 0.05 s      |
+
+- The two assembly builds run the same instructions; their differences are noise.
+- CPU per message was 0.15 s while the daemon drew every frame itself (tag `asm-baseline`).
+  `ps` resolves 0.01 s, so 0.01 s means "at the floor".
+- Footprint is what only this process costs. Resident size (43 MB asm, 60 MB Rust) also
+  counts framework pages shared with every other app.
 
 ## Limits
 
