@@ -27,7 +27,12 @@ BSS g_atlas_w, 8            // its width in pixels
 BSS g_layer, 8              // CAMetalLayer
 BSS g_panel, 8
 BSS g_view, 8
-BSS g_link, 8               // CADisplayLink
+BSS g_track, 8              // CALayer: clips the text to the track, masked to fade at both ends
+BSS g_mask, 8               // CAGradientLayer
+BSS g_text, 8               // CALayer: the message, moved by the window server
+BSS g_live, 8               // 1 in the daemon: the text is a layer. 0 for snap: the shader draws it
+BSS g_kp_x, 8               // CFString "position.x"
+BSS g_kp_opacity, 8         // CFString "opacity"
 BSS g_font_body, 8          // CTFont
 BSS g_font_tag, 8
 BSS g_col_ink, 8            // CGColor
@@ -46,16 +51,12 @@ BSS g_curlevel, 8           // its level; outlives it for the fade-out
 BSS g_legs, 120             // 5 x { from, to, seconds } doubles
 BSS g_nlegs, 8
 BSS g_leg, 8
-BSS g_leg_start, 8          // CACurrentMediaTime when the leg began (double)
-BSS g_text_x, 8             // text's left edge from the track's left, points (double)
+BSS g_text_x, 8             // snap only: text's left edge from the track's left, points (double)
 BSS g_text_w, 8             // (double)
 BSS g_tag_w, 8              // (double)
 BSS g_tagtex_w, 8           // tag label's own width (double)
 BSS g_endtex_w, 8           // (double)
-BSS g_fading, 8
-BSS g_fade_start, 8         // (double)
-BSS g_alpha, 8              // (double)
-BSS g_gen, 8                // bumped whenever the playhead jumps; stale wake-ups compare and drop
+BSS g_gen, 8                // bumped whenever a timer is set or voided; a stale one compares and drops
 BSS g_nlinks, 8
 BSS g_links, 4096           // 128 x { x0, x1 (doubles, points into the text), url ptr, url len }
 BSS g_segs, 40960           // 2048 x Seg
@@ -65,7 +66,7 @@ BSS g_uni, 80               // the fragment shader's uniforms
 .section __TEXT,__const
 .p2align 3
 .globl K_H, K_END, K_TAGPAD2, K_FADE, K_FADE_T, K_BODY_PT, K_TAG_PT, K_BODY_KERN, K_TAG_KERN
-.globl K_NS, K_REST, K_W_DEFAULT, K_accent, K_onaccent, K_ink, K_linkcol, K_accent_f, K_bg_f
+.globl K_NS, K_HALF, K_REST, K_W_DEFAULT, K_accent, K_onaccent, K_ink, K_linkcol, K_accent_f, K_bg_f
 K_H:         .double 34.0       // strip height
 K_END:       .double 76.0       // width of the queue counter at the right
 K_TAGPAD2:   .double 32.0       // padding either side of the tag label, summed
@@ -77,6 +78,7 @@ K_BODY_KERN: .double 0.8
 K_TAG_KERN:  .double 1.4
 K_REST:      .double 18.0
 K_NS:        .double 1e9
+K_HALF:      .double 0.5
 K_W_DEFAULT: .double 1512.0
 
 // sRGB, by level: ok #1a7fc1, warn #ffb000, err #b2185f, run #1a7fc1

@@ -4,6 +4,10 @@
 //
 // Threads: the socket thread reads and sanitises requests, then hands each to the main
 // queue. Everything else - the queue, the playhead, drawing - is main-thread only.
+//
+// Motion belongs to the window server. Each leg of a message's path is one
+// CABasicAnimation on the text layer plus one timer for its end, so between legs this
+// process is asleep: no display link, no per-frame code, no frames of its own.
 
 .include "macros.inc"
 
@@ -12,6 +16,8 @@ L_sockname:   .asciz "banner-asm.sock"
 L_empty:      .asciz ""
 L_clsname:    .asciz "BannerView"
 L_types_v:    .asciz "v@:@"
+L_kp_x:       .asciz "position.x"
+L_kp_opacity: .asciz "opacity"
 L_types_b:    .asciz "B@:@"
 L_e_sock:     .asciz "cannot create a socket"
 L_e_bind:     .asciz "cannot bind "
@@ -92,7 +98,9 @@ _daemon_run:
     mov w0, #0
     bl _exit
 
-// The panel under the menu bar of the primary display, its Metal layer and display link.
+// The panel under the menu bar of the primary display and its layers: the Metal layer
+// holds the still strip; above it a track layer, masked to fade at both ends, clips the
+// text layer that moves.
 .p2align 2
 _window_init:
     ENTER
@@ -166,11 +174,6 @@ _window_init:
     LA x3, L_types_v
     bl _class_addMethod
     mov x0, x21
-    LG x1, S_tick
-    LA x2, _view_tick
-    LA x3, L_types_v
-    bl _class_addMethod
-    mov x0, x21
     LG x1, S_acceptsFirstMouse
     LA x2, _view_accepts_first_mouse
     LA x3, L_types_b
@@ -224,22 +227,77 @@ _window_init:
     mov x2, x22
     MSG S_setContentView
 
-    mov x0, x22                     // paused until there is something to play
-    mov x2, x22
-    LG x3, S_tick
-    MSG S_displayLink
+    LG x0, C_CALayer                // track
+    MSG S_layer
     MSG S_retain
     mov x24, x0
-    SG x24, g_link, x9
+    SG x24, g_track, x9
     mov x2, #1
-    MSG S_setPaused
-    LG x0, C_NSRunLoop
-    MSG S_mainRunLoop
+    MSG S_setMasksToBounds
+    LG x0, C_CALayer                // text: anchored bottom-left, so position.x is its left edge
+    MSG S_layer
+    MSG S_retain
+    mov x25, x0
+    SG x25, g_text, x9
+    fmov d0, xzr
+    fmov d1, xzr
+    MSG S_setAnchorPoint
+    mov x0, x25
+    LDD d0, g_scale
+    MSG S_setContentsScale
+    LG x0, C_CAGradientLayer        // mask: clear, opaque, opaque, clear from left to right
+    MSG S_layer
+    MSG S_retain
+    mov x26, x0
+    SG x26, g_mask, x9
+    fmov d0, xzr
+    LDD d1, K_HALF
+    MSG S_setStartPoint
+    mov x0, x26
+    fmov d0, #1.0
+    LDD d1, K_HALF
+    MSG S_setEndPoint
+    sub sp, sp, #32
+    fmov d0, xzr
+    fmov d1, xzr
+    fmov d2, xzr
+    fmov d3, xzr
+    bl _CGColorCreateSRGB
+    str x0, [sp]
+    str x0, [sp, #24]
+    fmov d0, xzr
+    fmov d1, xzr
+    fmov d2, xzr
+    fmov d3, #1.0
+    bl _CGColorCreateSRGB
+    str x0, [sp, #8]
+    str x0, [sp, #16]
+    mov x0, #0
+    mov x1, sp
+    mov x2, #4
+    GOT x3, _kCFTypeArrayCallBacks
+    bl _CFArrayCreate
+    add sp, sp, #32
     mov x2, x0
-    GOT x3, _NSRunLoopCommonModes
-    ldr x3, [x3]
+    mov x0, x26
+    MSG S_setColors
     mov x0, x24
-    MSG S_addToRunLoop
+    mov x2, x26
+    MSG S_setMask
+    mov x0, x24
+    mov x2, x25
+    MSG S_addSublayer
+    mov x0, x23
+    mov x2, x24
+    MSG S_addSublayer
+    LA x0, L_kp_x
+    bl _cfstr
+    SG x0, g_kp_x, x9
+    LA x0, L_kp_opacity
+    bl _cfstr
+    SG x0, g_kp_opacity, x9
+    mov x8, #1
+    SG x8, g_live, x9
     LEAVE
 
 // serve_thread(fd): one connection at a time, any number of lines each.
@@ -439,24 +497,178 @@ _on_show:
     SG x8, g_qlen, x9
     LG x8, g_now
     cbnz x8, 3f
-    bl _CACurrentMediaTime
-    bl _start_next
-    bl _draw_now                    // a first frame before the panel shows, not a stale one
+    bl _start_next                  // draws a first frame, so the panel never shows a stale one
     LG x0, g_panel
     MSG S_orderFrontRegardless
-    LG x0, g_link
-    mov x2, #0
-    MSG S_setPaused
     LEAVE
 3:  bl _atlas_build                 // the counter at the right changed
-    bl _draw_now                    // by hand: the display link may be parked on a rest
+    bl _draw_now
     LEAVE
 
-// start_next(now: d0) -> 1 when a queued message became the one on screen
+// tx_begin() / tx_commit(): layer changes between them land at once, not animated.
+.globl _tx_begin, _tx_commit
+.p2align 2
+_tx_begin:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    LG x0, C_CATransaction
+    MSG S_begin
+    LG x0, C_CATransaction
+    mov x2, #1
+    MSG S_setDisableActions
+    ldp x29, x30, [sp], #16
+    ret
+.p2align 2
+_tx_commit:
+    LG x0, C_CATransaction
+    adrp x1, S_commit@PAGE
+    ldr x1, [x1, S_commit@PAGEOFF]
+    b _objc_msgSend
+
+// cfnum(d0) -> CFNumber, owned by the caller
+.p2align 2
+_cfnum:
+    stp x29, x30, [sp, #-32]!
+    mov x29, sp
+    str d0, [sp, #16]
+    mov x0, #0
+    mov x1, #13                     // kCFNumberDoubleType
+    add x2, sp, #16
+    bl _CFNumberCreate
+    ldp x29, x30, [sp], #32
+    ret
+
+// animate(layer, key path, from: d0, to: d1, seconds: d2): a linear CABasicAnimation.
+// The caller sets the model value to `to`, so nothing snaps back when it ends.
+.p2align 2
+_animate:
+    ENTER
+    mov x19, x0
+    mov x20, x1
+    fmov d8, d0
+    fmov d9, d1
+    fmov d10, d2
+    LG x0, C_CABasicAnimation
+    mov x2, x20
+    MSG S_animationWithKeyPath
+    mov x21, x0
+    fmov d0, d8
+    bl _cfnum
+    mov x22, x0
+    mov x2, x22
+    mov x0, x21
+    MSG S_setFromValue
+    mov x0, x22
+    bl _CFRelease
+    fmov d0, d9
+    bl _cfnum
+    mov x22, x0
+    mov x2, x22
+    mov x0, x21
+    MSG S_setToValue
+    mov x0, x22
+    bl _CFRelease
+    mov x0, x21
+    fmov d0, d10
+    MSG S_setDuration
+    mov x0, x19
+    mov x2, x21
+    mov x3, x20                     // keyed by its path: a new one replaces the old
+    MSG S_addAnimation
+    LEAVE
+
+// timer(seconds: d0): leg_end fires then, unless something bumps g_gen first.
+.p2align 2
+_timer:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    LDD d1, K_NS
+    fmul d0, d0, d1
+    fcvtzs x1, d0
+    mov x0, #0                      // DISPATCH_TIME_NOW
+    bl _dispatch_time
+    LG x8, g_gen
+    add x2, x8, #1
+    SG x2, g_gen, x9
+    GOT x1, __dispatch_main_q
+    LA x3, _leg_end
+    bl _dispatch_after_f
+    ldp x29, x30, [sp], #16
+    ret
+
+// leg_begin(): hands the current leg to the window server and sets a timer for its end.
+.p2align 2
+_leg_begin:
+    ENTER
+    LG x9, g_leg
+    LA x10, g_legs
+    mov x11, #24
+    madd x10, x9, x11, x10
+    ldp d8, d9, [x10]               // from, to
+    ldr d10, [x10, #16]             // seconds
+    bl _tx_begin
+    LG x0, g_text
+    fmov d0, d9
+    fmov d1, xzr
+    MSG S_setPosition
+    fcmp d8, d9
+    b.eq 1f                         // a rest: nothing moves, only the timer runs
+    LG x0, g_text
+    LG x1, g_kp_x
+    fmov d0, d8
+    fmov d1, d9
+    fmov d2, d10
+    bl _animate
+1:  bl _tx_commit
+    fmov d0, d10
+    bl _timer
+    LEAVE
+
+// leg_end(generation): main queue, when a leg or the fade-out is due to end.
+// Advances the playhead: next leg, next message, or fade the strip out when dry.
+.p2align 2
+_leg_end:
+    ENTER
+    LG x8, g_gen
+    cmp x8, x0
+    b.ne Le_out                     // stale: a click or a new message got there first
+    LG x19, g_now
+    cbnz x19, 1f
+    bl _hide                        // the fade-out has run its course
+    b Le_out
+1:  LG x9, g_leg
+    LG x10, g_nlegs
+    add x9, x9, #1
+    cmp x9, x10
+    b.hs 2f
+    SG x9, g_leg, x11
+    bl _leg_begin
+    b Le_out
+2:  mov x0, x19                     // the message has played out
+    bl _free
+    SG xzr, g_now, x9
+    bl _start_next
+    cbnz w0, Le_out
+    bl _tx_begin                    // queue dry: fade the whole strip, then hide
+    LG x0, g_layer
+    fmov s0, wzr
+    MSG S_setOpacity
+    LG x0, g_layer
+    LG x1, g_kp_opacity
+    fmov d0, #1.0
+    fmov d1, xzr
+    LDD d2, K_FADE_T
+    bl _animate
+    bl _tx_commit
+    LDD d0, K_FADE_T
+    bl _timer
+Le_out:
+    LEAVE
+
+// start_next() -> 1 when a queued message became the one on screen, drawn and moving
 .p2align 2
 _start_next:
     ENTER
-    fmov d8, d0
     LG x19, g_head
     cbnz x19, 1f
     mov w0, #0
@@ -478,43 +690,88 @@ _start_next:
     LDD d2, g_tag_w
     fsub d1, d1, d2
     LDD d2, K_END
-    fsub d1, d1, d2
+    fsub d8, d1, d2
+    fmov d1, d8
     LA x0, g_legs
     bl _banner_plan
     SG x0, g_nlegs, x9
     SG xzr, g_leg, x9
-    SG xzr, g_fading, x9
-    STD d8, g_leg_start
-    LG x8, g_gen
-    add x8, x8, #1
-    SG x8, g_gen, x9
-    LA x8, g_legs
-    ldr d0, [x8]
-    STD d0, g_text_x
+
+    bl _tx_begin                    // lay the track out for this tag's width
+    LG x0, g_layer                  // a fade-out may have been under way
+    MSG S_removeAllAnimations
+    LG x0, g_layer
+    fmov s0, #1.0
+    MSG S_setOpacity
+    LG x0, g_text
+    MSG S_removeAllAnimations
+    LG x0, g_track
+    LDD d0, g_tag_w
+    fmov d1, xzr
+    fmov d2, d8
+    LDD d3, K_H
+    MSG S_setFrame
+    LG x0, g_mask
+    fmov d0, xzr
+    fmov d1, xzr
+    fmov d2, d8
+    LDD d3, K_H
+    MSG S_setFrame
+    sub sp, sp, #32                 // gradient stops: 0, fade, 1 - fade, 1
+    LDD d0, K_FADE
+    fdiv d9, d0, d8
+    fmov d0, xzr
+    bl _cfnum
+    str x0, [sp]
+    fmov d0, d9
+    bl _cfnum
+    str x0, [sp, #8]
     fmov d0, #1.0
-    STD d0, g_alpha
+    fsub d0, d0, d9
+    bl _cfnum
+    str x0, [sp, #16]
+    fmov d0, #1.0
+    bl _cfnum
+    str x0, [sp, #24]
+    mov x0, #0
+    mov x1, sp
+    mov x2, #4
+    GOT x3, _kCFTypeArrayCallBacks
+    bl _CFArrayCreate
+    mov x20, x0
+    mov x21, #0
+3:  ldr x0, [sp, x21, lsl #3]
+    bl _CFRelease
+    add x21, x21, #1
+    cmp x21, #4
+    b.lo 3b
+    add sp, sp, #32
+    LG x0, g_mask
+    mov x2, x20
+    MSG S_setLocations
+    mov x0, x20
+    bl _CFRelease
+    bl _tx_commit
+    bl _draw_now
+    bl _leg_begin
     mov w0, #1
     LEAVE
 
-// hide(): off screen now, and stop ticking.
+// hide(): off screen now, every timer void, ready to show again.
 .p2align 2
 _hide:
     stp x29, x30, [sp, #-16]!
     mov x29, sp
-    SG xzr, g_fading, x9
     LG x8, g_gen
     add x8, x8, #1
     SG x8, g_gen, x9
     LG x0, g_panel
     mov x2, #0
     MSG S_orderOut
-    LG x0, g_link
-    mov x2, #1
-    MSG S_setPaused
     ldp x29, x30, [sp], #16
     ret
 
-// draw_now(): one frame to the layer.
+// draw_now(): one frame of the still strip to the Metal layer.
 .p2align 2
 _draw_now:
     ENTER
@@ -526,93 +783,6 @@ _draw_now:
     mov x1, x19
     bl _frame
 1:  LEAVE
-
-// -[BannerView tick:] once per display refresh while a message plays or the strip fades.
-// Advances the playhead: next leg, next message, or fade the strip out when dry.
-.p2align 2
-_view_tick:
-    ENTER
-    bl _objc_autoreleasePoolPush
-    mov x19, x0
-    bl _CACurrentMediaTime
-    fmov d8, d0
-    mov x20, #0                     // park after drawing: set on a leg that does not move
-    LG x8, g_now
-    cbnz x8, Lt_leg
-    LG x8, g_fading
-    cbz x8, Lt_hide
-    LDD d1, g_fade_start
-    fsub d0, d8, d1
-    LDD d2, K_FADE_T
-    fdiv d0, d0, d2
-    fmov d1, #1.0
-    fsub d0, d1, d0
-    fcmp d0, #0.0
-    b.le Lt_hide
-    STD d0, g_alpha
-    b Lt_draw
-Lt_hide:
-    bl _hide
-    b Lt_out
-Lt_leg:
-    LG x9, g_leg
-    LA x10, g_legs
-    mov x11, #24
-    madd x10, x9, x11, x10
-    ldp d1, d2, [x10]               // from, to
-    ldr d3, [x10, #16]              // seconds
-    LDD d4, g_leg_start
-    fsub d5, d8, d4
-    fcmp d5, d3
-    b.lt Lt_move
-    LG x12, g_nlegs
-    add x9, x9, #1
-    cmp x9, x12
-    b.hs Lt_done
-    SG x9, g_leg, x13               // a leg starts when the last one is seen to end, so a
-    STD d8, g_leg_start             // stall never eats into the time a message rests
-    b Lt_leg
-Lt_done:
-    STD d2, g_text_x
-    LG x0, g_now
-    bl _free
-    SG xzr, g_now, x9
-    fmov d0, d8
-    bl _start_next
-    cbnz w0, Lt_draw
-    mov x8, #1
-    SG x8, g_fading, x9
-    STD d8, g_fade_start
-    b Lt_draw
-Lt_move:
-    fsub d9, d3, d5                 // seconds left in the leg
-    fcmp d1, d2
-    cset x20, eq
-    fdiv d5, d5, d3
-    fsub d6, d2, d1
-    fmadd d0, d6, d5, d1
-    STD d0, g_text_x
-Lt_draw:
-    bl _draw_now
-    cbz x20, Lt_out
-    // A rest: the frame just drawn stays right until the leg ends, so stop the display
-    // link and sleep. Nothing runs, on CPU or GPU, while a message is simply being read.
-    LG x0, g_link
-    mov x2, #1
-    MSG S_setPaused
-    LDD d0, K_NS
-    fmul d0, d9, d0
-    fcvtzs x1, d0
-    mov x0, #0                      // DISPATCH_TIME_NOW
-    bl _dispatch_time
-    GOT x1, __dispatch_main_q
-    LG x2, g_gen
-    LA x3, _wake
-    bl _dispatch_after_f
-Lt_out:
-    mov x0, x19
-    bl _objc_autoreleasePoolPop
-    LEAVE
 
 // -[BannerView acceptsFirstMouse:] a click lands though the panel is never key.
 .p2align 2
@@ -637,9 +807,13 @@ _view_mouse_down:
     fsub d2, d2, d3
     fcmp d8, d2
     b.ge Lc_dismiss
-    fsub d8, d8, d1                 // into the text: links are where the eye sees them
-    LDD d1, g_text_x
-    fsub d8, d8, d1
+    fsub d8, d8, d1                 // into the track
+    LG x0, g_text                   // where the window server has the text this instant:
+    MSG S_presentationLayer         // links are clickable where the eye sees them
+    cbnz x0, 3f
+    LG x0, g_text
+3:  MSG S_position
+    fsub d8, d8, d0                 // into the text
     LG x19, g_nlinks
     LA x20, g_links
 1:  cbz x19, Lc_dismiss
@@ -658,33 +832,11 @@ Lc_dismiss:
     LG x0, g_now
     bl _free
     SG xzr, g_now, x9
-    bl _CACurrentMediaTime
     bl _start_next
-    cbz w0, 3f
-    LG x0, g_link                   // the next tick draws it
-    mov x2, #0
-    MSG S_setPaused
-    b Lc_out
-3:  bl _hide
+    cbnz w0, Lc_out
+    bl _hide
 Lc_out:
     LEAVE
-
-// wake(generation): main queue, when a rest is due to end. Resumes ticking, unless the
-// playhead has jumped since (a click, a new message) and this wake-up is stale.
-.p2align 2
-_wake:
-    stp x29, x30, [sp, #-16]!
-    mov x29, sp
-    LG x8, g_gen
-    cmp x8, x0
-    b.ne 1f
-    LG x8, g_now
-    cbz x8, 1f
-    LG x0, g_link
-    mov x2, #0
-    MSG S_setPaused
-1:  ldp x29, x30, [sp], #16
-    ret
 
 // open_url(bytes, len): only ever called with an http(s) URL banner_segments split out.
 .p2align 2

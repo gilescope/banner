@@ -595,8 +595,10 @@ _main:
     strh w8, [sp, #160]
     mov x23, #2
     add x24, sp, #160
+    mov x26, #1                     // then wait for it to go
     b Lm_write
 Lm_say:
+    mov x26, #0
     sub x0, x19, #1
     add x1, x20, #8
     bl _parse_say
@@ -647,5 +649,11 @@ Lm_write:
     sub x23, x23, x0
     b Lm_write
 Lm_ok:
-    mov w0, #0
+    cbz x26, 5f
+    tbnz w22, #31, 5f
+    mov w0, w22                     // quit returns once the daemon has closed the socket, so a
+    add x1, sp, #160                // message sent straight after starts a fresh one instead of
+    mov x2, #1                      // vanishing into the old one's last moments
+    bl _read
+5:  mov w0, #0
     bl _exit

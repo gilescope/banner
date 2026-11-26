@@ -1,6 +1,7 @@
-// Drawing. CoreText rasterises the three labels into one atlas (CPU, once per change);
-// Metal composes the strip from it in a single fragment shader (GPU, once per refresh).
-// Motion is one uniform: the text's x. Nothing is re-rasterised while a message moves.
+// Drawing. CoreText rasterises the three labels into one bitmap (CPU, once per change).
+// Metal composes the still parts of the strip from it in a single fragment shader, once per
+// change. The message row becomes the contents of a layer, and the window server moves
+// that layer: this process draws no frames while a message scrolls.
 
 .include "macros.inc"
 
@@ -44,6 +45,7 @@ L_e_snapout:  .asciz "cannot write the PNG to "
 .text
 
 // cfstr(cstr) -> CFString, owned by the caller
+.globl _cfstr
 .p2align 2
 _cfstr:
     mov x1, x0
@@ -648,6 +650,41 @@ _atlas_build:
     lsl x5, x26, #2
     MSG S_replaceRegion
 
+    LG x8, g_live
+    cbz x8, 3f
+    LDD d0, g_text_w                // the message row, cropped out, is the text layer's contents
+    fmul d0, d0, d8
+    frintp d0, d0
+    fmov d1, #2.0
+    fadd d0, d0, d1
+    ucvtf d1, x26
+    fmin d9, d0, d1                 // crop width, pixels
+    ucvtf d10, x28                  // row height, pixels
+    mov x0, x24
+    bl _CGBitmapContextCreateImage
+    mov x23, x0
+    fmov d0, xzr
+    fadd d1, d10, d10
+    fmov d2, d9
+    fmov d3, d10
+    bl _CGImageCreateWithImageInRect
+    mov x19, x0
+    mov x0, x23
+    bl _CGImageRelease
+    bl _tx_begin
+    LG x0, g_text
+    fmov d0, xzr
+    fmov d1, xzr
+    fdiv d2, d9, d8
+    LDD d3, K_H
+    MSG S_setBounds
+    LG x0, g_text
+    mov x2, x19
+    MSG S_setContents
+    bl _tx_commit
+    mov x0, x19
+    bl _CGImageRelease
+3:
     mov x0, x24
     bl _CGContextRelease
     mov x0, x25
@@ -705,6 +742,10 @@ _frame:
     sub x8, x8, #1
     ucvtf d1, x8
     fmin d0, d0, d1
+    LG x8, g_live                   // live, the text is a layer above this one: draw none
+    cmp x8, #0
+    fmov d1, xzr
+    fcsel d0, d0, d1, eq
     fcvt s0, d0
     str s0, [x21, #52]
     LDD d0, g_tagtex_w
@@ -721,8 +762,7 @@ _frame:
     str s0, [x21, #64]
     fcvt s0, d8
     str s0, [x21, #68]
-    LDD d0, g_alpha
-    fcvt s0, d0
+    fmov s0, #1.0
     str s0, [x21, #72]
 
     LG x0, C_MTLRenderPassDescriptor
@@ -840,8 +880,6 @@ _snap_main:
     bl _atlas_build
     LDD d0, K_REST
     STD d0, g_text_x
-    fmov d0, #1.0
-    STD d0, g_alpha
 
     LDD d0, g_W
     LDD d1, g_scale

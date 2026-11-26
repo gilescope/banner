@@ -77,15 +77,20 @@ Needs Xcode's Metal toolchain (`xcrun metal`) and macOS 14.
 | `msg.s`       | sanitise, split links, plan the scroll - pure, no calls out         |
 | `cli.s`       | `main`, options, the client, starting the daemon                    |
 | `daemon.s`    | panel, a view class built at run time, socket thread, the playhead  |
-| `gpu.s`       | CoreText rasterises three labels into one atlas; Metal draws        |
-| `strip.metal` | the whole strip as one fragment shader over one quad                |
+| `gpu.s`       | CoreText rasterises three labels into one bitmap; Metal draws       |
+| `strip.metal` | the still strip as one fragment shader over one quad                |
 | `objc.s`      | selector and class slots, resolved once at start                    |
 | `state.s`     | every global and layout constant                                    |
 
 The GPU half is Metal Shading Language, compiled at build time and embedded: Apple publishes
 no instruction set for its GPUs, so Metal is the lowest door there is. It is shaped for a
 tile-based deferred renderer - one opaque full-target quad, a don't-care load, no blending
-state - and while a message rests the display link is parked, so nothing runs on CPU or GPU.
+state - and it runs once per message, not once per frame.
+
+Motion belongs to the window server. The message is a layer; each leg of its path is one
+`CABasicAnimation` plus one timer for its end, so the daemon is asleep while text scrolls
+or rests. A click asks the layer where it is on screen at that instant, so links are
+clickable where the eye sees them.
 
 Differences from the Rust build:
 
@@ -93,18 +98,22 @@ Differences from the Rust build:
   so the two daemons can run side by side and never read each other's requests.
 - `banner snap OUT.png ...` replaces `banner preview`.
 - A message with no visible text is dropped, not shown as an empty strip.
-- The strip fades out over 0.35 s in the shader, with the tag still showing.
+- The strip fades out over 0.35 s with the tag still showing.
+- `banner quit` returns only once the daemon has gone.
 
-Measured on an M3 Max, one run each, a short message (`asm/` first):
+Measured on an M3 Max, one run each, a short message:
 
-| Metric                               | asm    | Rust    |
-| ------------------------------------ | ------ | ------- |
-| Binary                               | 148 kB | 26.1 MB |
-| Daemon cold start to strip on screen | 108 ms | 512 ms  |
-| Client, daemon warm (median of 3)    | 6.8 ms | 10.0 ms |
-| Daemon resident memory               | 43 MB  | 60 MB   |
-| CPU per message (slope over 3)       | 0.15 s | 0.39 s  |
-| CPU fixed, per daemon start          | 0.06 s | 0.17 s  |
+| Metric                               | asm     | Rust    |
+| ------------------------------------ | ------- | ------- |
+| Binary                               | 150 kB  | 26.1 MB |
+| Daemon cold start to strip on screen | 100 ms  | 512 ms  |
+| Client, daemon warm (median of 3)    | 7.5 ms  | 10.0 ms |
+| Daemon resident memory               | 43 MB   | 60 MB   |
+| CPU per message (slope over 3)       | 0.007 s | 0.39 s  |
+| CPU fixed, per daemon start          | 0.06 s  | 0.17 s  |
+
+CPU per message was 0.15 s while the daemon drew every frame itself (tag `asm-baseline`).
+`ps` resolves 0.01 s, so 0.007 s is "at the floor", not a third digit.
 
 ## Limits
 
