@@ -1,4 +1,0 @@
-# Matches rune's own pin.
-[toolchain]
-channel = "1.99.1"
-components = ["clippy", "rustfmt"]

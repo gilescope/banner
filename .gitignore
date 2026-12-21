@@ -1,5 +1,2 @@
 /target
 *.png
-/asm/build
-/asm-rs/target
-/hybrid/target

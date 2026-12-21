@@ -1,4 +1,4 @@
-//! The logic of `banner`, moved out of `../asm/msg.s` into Rust with behaviour unchanged.
+//! The logic of `banner`, moved out of the original assembly (`asm/msg.s` in git history) into Rust with behaviour unchanged.
 //!
 //! Everything here is pure: bytes in, bytes out, no allocation, no calls out, no `unsafe`
 //! (the crate forbids it). It is written so that it cannot panic - every index is a
@@ -670,7 +670,7 @@ mod tests {
         assert_eq!(long, format!("{}…", "é".repeat(399)).as_bytes());
     }
 
-    /// Expected bytes are what `../asm/msg.s` produces for the same input.
+    /// Expected bytes are what the original assembly produced for the same input.
     #[test]
     fn malformed_utf8_is_never_read_past_its_end_and_matches_the_assembly() {
         assert_eq!(cleaned(b"\xf0\x9f", 400), b"\xf0\x9f");

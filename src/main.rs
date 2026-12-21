@@ -1,70 +1,44 @@
-//! `banner` - scroll a notification strip across the top of the screen.
+//! `banner`: a hand-written AArch64 program moved into Rust wherever Rust can say it.
 //!
-//! `banner "text"` posts to a daemon over a Unix socket, starting it on first use.
-//! `banner quit` stops it. `banner preview [rune flags]` shows the strip in a window or,
-//! with `--snap out.png --scene ok --at 2`, renders it headless.
+//! Behaviour is the assembly's, call for call (it lives in git history). Who keeps the books:
+//!
+//! - Logic (sanitising, link splitting, scroll planning, option and wire parsing) is the
+//!   `banner_core` library: safe Rust that forbids `unsafe` and has tests.
+//! - System and framework calls are typed `extern` declarations (`sys`).
+//! - Objective-C sends stay assembly - inline `asm!` (`objc`), with the operands declared
+//!   so the compiler allocates registers around each one.
+//!
+//! No std, no allocator of its own, no unwinding.
 
+#![no_std]
+#![no_main]
+#![deny(missing_docs)]
+// The bodies below are sequences of foreign calls: one `unsafe fn` per routine states the
+// contract once, instead of a block around every line.
+#![allow(unsafe_op_in_unsafe_fn)]
+
+mod cli;
 mod daemon;
-mod ipc;
-mod msg;
+mod gpu;
+mod objc;
+mod state;
+mod sys;
 
-use clap::Parser;
-use msg::{Level, Msg, Request};
-use std::process::ExitCode;
+use core::ffi::{c_char, c_int};
+use core::panic::PanicInfo;
 
-/// Scroll a message across the top of the screen. URLs in it are clickable.
-#[derive(Parser)]
-#[command(
-    version,
-    after_help = "Other forms: `banner quit` stops the daemon; `banner preview` opens the strip in a window."
-)]
-struct Say {
-    /// Colour and glyph: ok ◈ blue, warn ⚠ amber, err ✗ crimson, run ⟳ blue.
-    #[arg(short, long, value_enum, default_value_t = Level::Ok)]
-    level: Level,
-    /// Who is speaking, shown in the tag (default: $BANNER_FROM, else the directory name).
-    #[arg(short, long)]
-    from: Option<String>,
-    /// The message; several words are joined with spaces.
-    #[arg(required = true)]
-    text: Vec<String>,
+/// The C entry point.
+///
+/// # Safety
+/// Called once by the C runtime, with `argv` pointing at `argc` NUL-terminated strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
+    cli::main(cli::Args::new(argc, argv))
 }
 
-fn default_source() -> String {
-    std::env::var("BANNER_FROM")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            let cwd = std::env::current_dir().ok();
-            cwd.and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
-                .unwrap_or_default()
-        })
-}
-
-fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
-    let result = match args.next().as_deref() {
-        Some("daemon") => daemon::run(),
-        Some("preview") => {
-            daemon::preview(args.collect());
-            Ok(())
-        }
-        Some("quit") => ipc::send(&Request::Quit),
-        _ => {
-            let say = Say::parse();
-            let source = say.from.unwrap_or_else(default_source);
-            ipc::send(&Request::Show(Msg {
-                level: say.level,
-                source,
-                text: say.text.join(" "),
-            }))
-        }
-    };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("banner: {e}");
-            ExitCode::FAILURE
-        }
-    }
+/// Nothing here panics by construction; if that is ever wrong, die loudly, not quietly.
+#[panic_handler]
+fn panic(_: &PanicInfo) -> ! {
+    // SAFETY: abort takes no arguments and does not return.
+    unsafe { sys::abort() }
 }

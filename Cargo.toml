@@ -4,19 +4,24 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 description = "Scrolls a cyberpunk notification strip across the top of the screen"
+build = "build.rs"
 
-[dependencies]
-clap = { version = "4", features = ["derive"] }
-# Pre-release: pin a rev of `dev` (never rewritten upstream).
-rune = { git = "https://github.com/anomalyco/rune", rev = "3675303d8be65a0e11dad2e8be00a470b4f03042" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+[lib]
+name = "banner_core"
+path = "src/lib.rs"
 
-[target.'cfg(target_os = "macos")'.dependencies]
-objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSScreen", "NSResponder"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSGeometry", "NSArray"] }
+[profile.dev]
+panic = "abort"
 
 [profile.release]
-lto = "thin"
+panic = "abort"
+# Sized, not unrolled: within about a tenth of the hand-written machine code. Nothing here is hot.
+opt-level = "s"
 strip = true
+lto = true
+codegen-units = 1
+
+[[bin]]
+name = "banner"
+path = "src/main.rs"
+test = false

@@ -1,450 +1,442 @@
-//! The long-lived half: a Rune edge overlay that plays queued messages one at a time.
+//! The long-lived half: a borderless, non-activating panel on every Space that plays queued
+//! messages one at a time. It never takes focus. A click on a link opens it; a click
+//! anywhere else dismisses the message at once.
 //!
-//! The overlay is a non-activating panel on every Space; it never takes focus. Input mode is
-//! `Regions` and the whole strip is one region: a click on a link opens it, a click anywhere
-//! else dismisses the message at once. Nothing under the strip is clickable while it shows.
+//! Threads: the socket thread reads and sanitises requests, then hands each to the main
+//! queue. Everything else - the queue, the playhead, drawing - is main-thread only.
+//!
+//! Motion belongs to the window server. Each leg of a message's path is one
+//! CABasicAnimation on the text layer plus one timer for its end, so between legs this
+//! process is asleep: no display link, no per-frame code, no frames of its own.
 
-use crate::ipc;
-use crate::msg::{self, Leg, Level, Msg, Request, Seg};
-use rune::color::hex;
-use rune::tok::{Family, TextStyle};
-use rune::{
-    App, AppSpec, Color, Cursor, Cx, El, OverlayHandle, OverlayInput, OverlayOptions, OverlaySpec, ScreenEdge, Tween,
-    Tx, el, row, text,
-};
-use std::collections::VecDeque;
-use std::io;
-use std::time::Duration;
+use crate::cli::{die_errno, die3, log3, path_bytes};
+use crate::gpu::{self, END_W, FADE, HEIGHT};
+use crate::objc::{self, C, S, class, msg, msgf, msgr, sel};
+use crate::state::{Node, g};
+use crate::sys::{self, Id};
+use crate::{cli, sys::NUMBER_DOUBLE};
+use banner_core::{MAX_CHARS, MAX_SOURCE_CHARS, Request, clean, parse_request, plan};
+use core::ffi::{c_int, c_void};
+use core::mem::size_of;
+use core::ptr::{null, null_mut};
 
-const HEIGHT: f32 = 34.0;
-const FADE: f32 = 28.0;
-const END_W: f32 = 76.0;
-const TAG_PAD: f32 = 16.0;
-/// Tweens start when first drawn, a frame or two after the state changes; ending a leg this
-/// much late lets the tween reach its end value instead of being cut short.
-const LEG_SLACK: f64 = 0.12;
+/// Seconds the strip takes to fade once the queue is dry.
+const FADE_SECS: f64 = 0.35;
 
-static FONTS: &[&[u8]] = &[include_bytes!("../assets/AudiowideMono.ttf")];
-const FACE: Family = Family::Named("Audiowide, JuliaMono, Menlo");
-const BODY: TextStyle = TextStyle::new(15.0, 400.0).family(FACE).tracking(0.8);
-const TAG: TextStyle = TextStyle::new(13.0, 400.0).family(FACE).tracking(1.4);
-
-fn rgb(s: &str) -> Color {
-    hex(s).expect("palette literals are valid #rrggbb")
-}
-
-struct Palette {
-    accent: Color,
-    ink: Color,
-    link: Color,
-    bg: Color,
-    on_accent: Color,
-}
-
-fn palette(level: Level) -> Palette {
-    let accent = match level {
-        Level::Ok | Level::Run => "#1a7fc1",
-        Level::Warn => "#ffb000",
-        Level::Err => "#b2185f",
-    };
-    let on_accent = if level == Level::Warn { "#140d00" } else { "#f4faff" };
-    Palette {
-        accent: rgb(accent),
-        ink: rgb("#d9ecfa"),
-        link: rgb("#ffcf5c"),
-        bg: rgb("#05080d").alpha(0.9),
-        on_accent: rgb(on_accent),
+/// Runs until `banner quit`. Exits at once if another daemon owns the socket.
+pub unsafe fn run() -> ! {
+    cli::socket_path();
+    if cli::sock_connect() >= 0 {
+        sys::exit(0);
     }
-}
-
-fn width(s: &str, style: TextStyle) -> f32 {
-    rune::text::measure(s, &[], style, None).0
-}
-
-struct Playing {
-    msg: Msg,
-    /// Each segment with its measured width.
-    segs: Vec<(Seg, f32)>,
-    gap: f32,
-    text_w: f32,
-    legs: Vec<Leg>,
-    leg: usize,
-    x: Tween<[f32; 2]>,
-    leg_ends: f64,
-    key: u64,
-}
-
-impl Playing {
-    fn new(msg: Msg, track_w: f32, key: u64, tx: &mut Tx) -> Playing {
-        let gap = width(" ", BODY).max(4.0);
-        let segs: Vec<(Seg, f32)> = msg::segments(&msg.text)
-            .into_iter()
-            .map(|s| {
-                let w = match &s {
-                    Seg::Text(t) => width(t, BODY),
-                    Seg::Link { label, .. } => width(label, BODY),
-                };
-                (s, w)
-            })
-            .collect();
-        let gaps = gap * segs.len().saturating_sub(1) as f32;
-        let text_w = segs.iter().map(|(_, w)| w).sum::<f32>() + gaps;
-        let legs = msg::plan(text_w, track_w);
-        let x = Tween::linear([track_w, 0.0], [track_w, 0.0], Duration::ZERO);
-        let mut p = Playing {
-            msg,
-            segs,
-            gap,
-            text_w,
-            legs,
-            leg: 0,
-            x,
-            leg_ends: 0.0,
-            key,
-        };
-        p.start_leg(tx);
-        p
+    let path = path_bytes(&g!().sockpath);
+    sys::unlink(path.as_ptr().cast()); // nobody answered: a file here is a dead daemon's leftover
+    let fd = sys::socket(1, 1, 0);
+    if fd < 0 {
+        die_errno(b"cannot create a socket", b"");
     }
-
-    fn start_leg(&mut self, tx: &mut Tx) {
-        let Leg { from, to, time } = self.legs[self.leg];
-        self.x = Tween::linear([from, 0.0], [to, 0.0], time);
-        self.leg_ends = tx.clock() + time.as_secs_f64() + LEG_SLACK;
-        tx.wake_after(time + Duration::from_secs_f64(LEG_SLACK));
+    let addr = cli::make_addr();
+    if sys::bind(fd, &addr, 106) != 0 {
+        die_errno(b"cannot bind ", path);
     }
+    if sys::listen(fd, 16) != 0 {
+        die_errno(b"cannot listen on ", path);
+    }
+    objc::init();
+    let app = msg!(class(C::NSApplication), SharedApplication);
+    msg!(app, SetActivationPolicy, 1usize); // accessory: no Dock icon
+    gpu::init();
+    gpu::text_init();
+    window_init();
+    let mut thread = 0usize;
+    // The descriptor rides in the pointer argument: widening an int, not a real address.
+    if sys::pthread_create(&mut thread, null(), serve, fd as usize as *mut c_void) != 0 {
+        die3(b"cannot start the socket thread", b"", b"", 1);
+    }
+    msg!(app, Run);
+    sys::exit(0)
 }
 
-pub struct State {
-    screen_w: f32,
-    queue: VecDeque<Msg>,
-    now: Option<Playing>,
-    seq: u64,
-    overlay: Option<OverlayHandle<State>>,
-}
-
-impl State {
-    fn new(screen_w: f32) -> State {
-        State {
-            screen_w,
-            queue: VecDeque::new(),
-            now: None,
-            seq: 0,
-            overlay: None,
-        }
-    }
-
-    fn tag_w(msg: &Msg) -> f32 {
-        width(&tag_label(msg), TAG) + 2.0 * TAG_PAD
-    }
-
-    fn push(&mut self, msg: Msg, tx: &mut Tx) {
-        self.queue.push_back(msg);
-        self.step(tx);
-    }
-
-    /// Advances the playhead: next leg, next message, or fade the strip out when dry.
-    /// True when the view must rebuild.
-    fn step(&mut self, tx: &mut Tx) -> bool {
-        let mut changed = false;
-        loop {
-            match &mut self.now {
-                Some(p) if tx.clock() < p.leg_ends => return changed,
-                Some(p) if p.leg + 1 < p.legs.len() => {
-                    p.leg += 1;
-                    p.start_leg(tx);
-                    return true;
-                }
-                Some(_) => {
-                    self.now = None;
-                    changed = true;
-                }
-                None => {
-                    let Some(msg) = self.queue.pop_front() else {
-                        if let (true, Some(overlay)) = (changed, &self.overlay) {
-                            overlay.fade_out(Duration::from_millis(350));
-                        }
-                        return changed;
-                    };
-                    self.seq += 1;
-                    let track_w = self.screen_w - Self::tag_w(&msg) - END_W;
-                    self.now = Some(Playing::new(msg, track_w, self.seq, tx));
-                    return true;
-                }
-            }
-        }
-    }
-
-    fn dismiss(&mut self, tx: &mut Tx) {
-        self.now = None;
-        if self.queue.is_empty()
-            && let Some(overlay) = &self.overlay
-        {
-            overlay.hide();
-        }
-        self.step(tx);
-    }
-}
-
-fn tag_label(msg: &Msg) -> String {
-    if msg.source.is_empty() {
-        msg.level.tag().to_owned()
-    } else {
-        format!("{} // {}", msg.level.tag(), msg.source)
-    }
-}
-
-fn segment(seg: &Seg, w: f32, p: &Palette) -> El {
-    match seg {
-        Seg::Text(t) => text(t.clone()).font(BODY).color(p.ink).single_line().w(w),
-        Seg::Link { label, url } => {
-            let url = url.clone();
-            let underline = el()
-                .pin(Some(0.0), None, Some(0.0), Some(7.0))
-                .h(1.0)
-                .fill(p.link.alpha(0.7));
-            el().key(format!("link-{url}"))
-                .w(w)
-                .h_full()
-                .hit()
-                .cursor(Cursor::Pointer)
-                .on_press_tx(move |_: &mut State, tx: &mut Tx| {
-                    if let Err(e) = tx.open_url(&url) {
-                        eprintln!("banner: refused to open {url}: {e:?}");
-                    }
-                })
-                .child(
-                    row()
-                        .h_full()
-                        .items_center()
-                        .child(text(label.clone()).font(BODY).color(p.link).single_line()),
-                )
-                .child(underline)
-        }
-    }
-}
-
-fn hairline(top: bool, c: Color) -> El {
-    let (t, b) = if top { (Some(0.0), None) } else { (None, Some(0.0)) };
-    el().pin(Some(0.0), t, Some(0.0), b).h(1.5).fill(c).shadow(0.0, 7.0, c)
-}
-
-fn view(s: &State, _: &mut Cx<State>) -> El {
-    let Some(playing) = &s.now else { return el() };
-    let p = palette(playing.msg.level);
-
-    let tag = row()
-        .key("tag")
-        .w(State::tag_w(&playing.msg))
-        .h_full()
-        .center()
-        .fill(p.accent)
-        .child(text(tag_label(&playing.msg)).font(TAG).color(p.on_accent).single_line());
-
-    let line = row()
-        .key(format!("msg-{}-{}", playing.key, playing.leg))
-        .absolute(0.0, 0.0)
-        .w(playing.text_w)
-        .h(HEIGHT)
-        .items_center()
-        .gap(playing.gap)
-        .live_offset(&playing.x)
-        .children(playing.segs.iter().map(|(seg, w)| segment(seg, *w, &p)));
-    let track = el()
-        .key("track")
-        .grow(1.0)
-        .h_full()
-        .clip_fade(FADE, 0.0, FADE, 0.0)
-        .child(line);
-
-    let waiting = s.queue.len();
-    let end_label = if waiting == 0 {
-        "▸▸▸".to_owned()
-    } else {
-        format!("+{waiting} ▸▸")
-    };
-    let end = row()
-        .w(END_W)
-        .h_full()
-        .center()
-        .child(text(end_label).font(TAG).color(p.accent).single_line());
-
-    el().w_full()
-        .h(HEIGHT)
-        .hit()
-        .cursor(Cursor::Pointer)
-        .on_press_tx(|s: &mut State, tx: &mut Tx| s.dismiss(tx))
-        .child(row().w_full().h_full().fill(p.bg).child(tag).child(track).child(end))
-        .child(hairline(true, p.accent))
-        .child(hairline(false, p.accent))
-}
-
-fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
-    s.step(tx)
-}
-
-fn demo(level: Level, text: &str) -> Msg {
-    Msg {
-        level,
-        source: "demo".into(),
-        text: text.into(),
-    }
-}
-
-fn spec() -> AppSpec<State> {
-    AppSpec {
-        fonts: FONTS,
-        poll: Some(poll),
-        // Headless only (`banner preview --snap x.png --scene warn --at 2`): a real run plays
-        // these through `poll`, so the snapshot shows the strip at rest.
-        scenes: &[
-            ("ok", |s| {
-                s.queue
-                    .push_back(demo(Level::Ok, "build green - PR ready: https://github.com/o/r/pull/7"))
-            }),
-            ("warn", |s| {
-                s.queue.push_back(demo(Level::Warn, "CI red on fmt, pushing a fix"))
-            }),
-            ("err", |s| {
-                s.queue.push_back(demo(Level::Err, "blocked: need your sign-off"))
-            }),
-            ("run", |s| {
-                s.queue.push_back(demo(Level::Run, "syncing mainnet, 40 min left"))
-            }),
-        ],
-        ..AppSpec::new("banner", (1512.0, HEIGHT), || State::new(1512.0), view)
-    }
-}
-
-/// Primary display: (width, height of the menu bar and notch above the usable area), in points.
-#[cfg(target_os = "macos")]
-fn screen() -> Option<(f32, f32)> {
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::NSScreen;
-
-    let screen = NSScreen::screens(MainThreadMarker::new()?).firstObject()?;
-    let (full, usable) = (screen.frame(), screen.visibleFrame());
-    // Cocoa's origin is bottom-left, so the top inset is the difference of the two top edges.
-    let top = (full.origin.y + full.size.height) - (usable.origin.y + usable.size.height);
-    Some((full.size.width as f32, top as f32)) // lossy on purpose: screen points fit f32
-}
-
-#[cfg(not(target_os = "macos"))]
-fn screen() -> Option<(f32, f32)> {
-    None
-}
-
-/// Opens the strip in an ordinary window, or renders it headless with Rune's tooling flags.
-pub fn preview(args: Vec<String>) {
-    App::new(spec()).args(args).run();
-}
-
-/// Runs until `banner quit`. Returns at once if another daemon already owns the socket.
-pub fn run() -> io::Result<()> {
-    let Some(listener) = ipc::listen()? else { return Ok(()) };
-    let (screen_w, top) = screen().unwrap_or_else(|| {
-        eprintln!("banner: could not read the primary display; assuming 1512 pt wide, 0 pt menu bar");
-        (1512.0, 0.0)
-    });
-
-    let mut app = App::new(spec()).args(Vec::new()).windowless().accessory();
-    let strip = OverlaySpec {
-        edge: ScreenEdge::Top,
-        margin: top,
-        ..OverlaySpec::new("banner", (screen_w, HEIGHT), view)
-    };
-    let options = OverlayOptions {
-        input: OverlayInput::Regions,
-        prewarm: true,
-        ..Default::default()
-    };
-    let overlay = app.overlay(strip.options(options).poll(poll), State::new(screen_w));
-    let quit = app.handle();
-
-    std::thread::spawn(move || {
-        ipc::serve(listener, move |req| match req {
-            Request::Quit => quit.quit(),
-            Request::Show(msg) => {
-                let (msg, handle) = (msg.sanitised(), overlay.clone());
-                overlay.show();
-                overlay.update(move |s, tx| {
-                    s.overlay = Some(handle);
-                    s.push(msg, tx);
-                });
-            }
-        });
-    });
-    app.run();
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rune::{Env, Runtime};
-
-    /// A runtime that has played `text` until it pauses at the left of the strip.
-    fn resting(text: &str) -> Runtime<State> {
-        let mut state = State::new(1512.0);
-        state.queue.push_back(demo(Level::Ok, text));
-        let env = Env {
-            system_dark: true,
-            scale: 2.0,
-        };
-        let mut rt = Runtime::new(state, view, (1512.0, HEIGHT), env);
-        rt.poll = Some(poll);
-        // Leg 1 is the pause at the left: hit boxes are where the eye is.
-        for _ in 0..600 {
-            rt.frame(1.0 / 60.0);
-            if rt.state.now.as_ref().is_some_and(|p| p.leg == 1) {
-                return rt;
-            }
-        }
-        panic!("the message never came to rest");
-    }
-
-    fn click(rt: &mut Runtime<State>, key: &str) {
-        let (x, y) = rt
-            .find(key)
-            .unwrap_or_else(|| panic!("no element keyed {key:?} on the strip"));
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(1.0 / 60.0);
-    }
-
-    #[test]
-    fn clicking_a_link_asks_the_system_to_open_exactly_that_url() {
-        let mut rt = resting("PR up: https://github.com/o/r/pull/7.");
-        click(&mut rt, "link-https://github.com/o/r/pull/7");
-        let opened = rt.take_url_requests();
-        assert_eq!(opened, ["https://github.com/o/r/pull/7"]);
-        assert!(rt.state.now.is_some(), "opening a link is not a dismissal");
-    }
-
-    #[test]
-    fn clicking_the_tag_dismisses_the_message_and_plays_the_next() {
-        let mut rt = resting("first");
-        rt.state.queue.push_back(demo(Level::Warn, "second"));
-        click(&mut rt, "tag");
-        let now = rt.state.now.as_ref().expect("the queued message starts at once");
-        assert_eq!((now.msg.text.as_str(), rt.state.queue.len()), ("second", 0));
-    }
-
-    #[test]
-    fn clicking_anywhere_on_the_strip_dismisses_the_message() {
-        let mut rt = resting("first");
-        click(&mut rt, "track");
-        assert!(
-            rt.state.now.is_none(),
-            "a click off the tag and off any link still dismisses"
+/// The panel under the menu bar of the primary display and its layers: the Metal layer
+/// holds the still strip; above it a track layer, masked to fade at both ends, clips the
+/// text layer that moves.
+unsafe fn window_init() {
+    let screen = msg!(msg!(class(C::NSScreen), Screens), FirstObject);
+    if screen.is_null() {
+        die3(
+            b"no display: NSScreen lists none, so there is nowhere to put the strip",
+            b"",
+            b"",
+            1,
         );
     }
+    let frame = msgr!(screen, Frame);
+    let visible = msgr!(screen, VisibleFrame);
+    let top = visible.1 + visible.3; // top of the usable area: Cocoa's origin is bottom-left
+    let (w, scale) = (frame.2, msgr!(screen, BackingScaleFactor).0);
+    (g!().w, g!().scale) = (w, scale);
 
-    #[test]
-    fn the_strip_empties_once_a_message_has_played_out() {
-        let mut rt = resting("short");
-        for _ in 0..60 * 6 {
-            rt.frame(1.0 / 60.0);
+    // borderless | non-activating panel; buffered backing
+    let panel = msgf!(
+        msg!(class(C::NSPanel), Alloc),
+        InitPanel,
+        [frame.0, top - HEIGHT, w, HEIGHT],
+        128usize,
+        2usize,
+        0usize
+    );
+    g!().panel = panel;
+    msg!(panel, SetLevel, 25usize); // NSStatusWindowLevel
+    msg!(panel, SetCollectionBehavior, 337usize); // all Spaces | stationary | ignores cycle | beside full screen
+    msg!(panel, SetOpaque, 0usize);
+    msg!(panel, SetHasShadow, 0usize);
+    msg!(panel, SetHidesOnDeactivate, 0usize); // a panel hides when its app is not active; this one is never active
+    msg!(panel, SetAnimationBehavior, 2usize); // none: appear in place, no zoom
+    msg!(panel, SetIgnoresMouseEvents, 0usize); // said outright: a see-through window may let clicks fall through
+    msg!(panel, SetBackgroundColor, msg!(class(C::NSColor), ClearColor));
+
+    // BannerView : NSView, built at run time
+    let cls = sys::objc_allocateClassPair(class(C::NSView), c"BannerView".as_ptr(), 0);
+    sys::class_addMethod(cls, sel(S::MouseDown), mouse_down as *const c_void, c"v@:@".as_ptr());
+    sys::class_addMethod(
+        cls,
+        sel(S::AcceptsFirstMouse),
+        accepts_first_mouse as *const c_void,
+        c"B@:@".as_ptr(),
+    );
+    sys::objc_registerClassPair(cls);
+    let view = msgf!(msg!(cls, Alloc), InitWithFrame, [0.0, 0.0, w, HEIGHT]);
+
+    let layer = msg!(msg!(class(C::CAMetalLayer), Layer), Retain);
+    g!().layer = layer;
+    msg!(layer, SetDevice, g!().device);
+    msg!(layer, SetPixelFormat, gpu::BGRA8);
+    msg!(layer, SetOpaque, 0usize);
+    msgf!(layer, SetContentsScale, [scale]);
+    msgf!(layer, SetDrawableSize, [w * scale, HEIGHT * scale]);
+    msg!(
+        layer,
+        SetColorspace,
+        sys::CGColorSpaceCreateWithName(sys::kCGColorSpaceSRGB)
+    );
+    msg!(view, SetLayer, layer);
+    msg!(view, SetWantsLayer, 1usize);
+    msg!(panel, SetContentView, view);
+
+    let track = msg!(msg!(class(C::CALayer), Layer), Retain);
+    msg!(track, SetMasksToBounds, 1usize);
+    let text = msg!(msg!(class(C::CALayer), Layer), Retain);
+    msgf!(text, SetAnchorPoint, [0.0, 0.0]); // bottom-left, so position.x is its left edge
+    msgf!(text, SetContentsScale, [scale]);
+    let mask = msg!(msg!(class(C::CAGradientLayer), Layer), Retain);
+    msgf!(mask, SetStartPoint, [0.0, 0.5]);
+    msgf!(mask, SetEndPoint, [1.0, 0.5]);
+    let (clear, opaque) = (
+        sys::CGColorCreateSRGB(0.0, 0.0, 0.0, 0.0),
+        sys::CGColorCreateSRGB(0.0, 0.0, 0.0, 1.0),
+    );
+    let colors = [clear, opaque, opaque, clear]; // from left to right
+    msg!(
+        mask,
+        SetColors,
+        sys::CFArrayCreate(null_mut(), colors.as_ptr(), 4, &raw const sys::kCFTypeArrayCallBacks)
+    );
+    msg!(track, SetMask, mask);
+    msg!(track, AddSublayer, text);
+    msg!(layer, AddSublayer, track);
+    (g!().track, g!().text, g!().mask) = (track, text, mask);
+    g!().kp_x = gpu::cfstr(c"position.x");
+    g!().kp_opacity = gpu::cfstr(c"opacity");
+    g!().live = true;
+}
+
+/// The socket thread: one connection at a time, any number of lines each.
+extern "C" fn serve(arg: *mut c_void) -> *mut c_void {
+    // SAFETY: `arg` is the listening descriptor run() passed; linebuf and scratch are this
+    // thread's alone.
+    unsafe {
+        let listener = arg as usize as c_int; // narrowing back the int that rode in the pointer
+        loop {
+            let fd = sys::accept(listener, null_mut(), null_mut());
+            if fd < 0 {
+                log3(b"accept failed", b"", b"");
+                sys::usleep(100_000); // do not spin on a persistent failure
+                continue;
+            }
+            let timeout = [2i64, 0]; // a stuck client must not wedge the queue for everyone else
+            sys::setsockopt(fd, 0xffff, 0x1006, timeout.as_ptr().cast(), 16);
+            let (mut len, mut overflowed, mut byte) = (0usize, false, 0u8);
+            let flush = |len: &mut usize, overflowed: &mut bool| {
+                match g!().linebuf.get(..*len) {
+                    Some(line) if !*overflowed => process_line(line),
+                    _ => log3(b"ignored a request longer than 8191 bytes", b"", b""),
+                }
+                (*len, *overflowed) = (0, false);
+            };
+            while sys::read(fd, (&raw mut byte).cast(), 1) == 1 {
+                if byte == b'\n' {
+                    flush(&mut len, &mut overflowed);
+                } else if let Some(slot) = g!().linebuf.get_mut(len).filter(|_| len < 8191) {
+                    *slot = byte;
+                    len += 1;
+                } else {
+                    overflowed = true;
+                }
+            }
+            if len > 0 {
+                flush(&mut len, &mut overflowed); // a last line with no newline still counts
+            }
+            sys::close(fd);
         }
-        assert!(rt.state.now.is_none(), "pause + linger + zoom-off is well under 6 s");
     }
+}
+
+/// True when the bytes are well-formed UTF-8, by CoreFoundation's reading.
+unsafe fn utf8_ok(bytes: &[u8]) -> bool {
+    let s = sys::CFStringCreateWithBytes(null_mut(), bytes.as_ptr(), bytes.len().cast_signed(), sys::UTF8, false);
+    if s.is_null() {
+        return false;
+    }
+    sys::CFRelease(s);
+    true
+}
+
+/// A request off the wire. Untrusted: validated as UTF-8, stripped of control characters
+/// and capped before anything else sees it.
+unsafe fn process_line(line: &[u8]) {
+    const MALFORMED: &[u8] = b"ignored malformed request (expected Q, or <o|w|e|r> source 0x1F text, as UTF-8)";
+    match parse_request(line) {
+        Request::Quit => sys::exit(0),
+        Request::Show { level, source, text } if utf8_ok(source) && utf8_ok(text) => {
+            let node: *mut Node = sys::calloc(1, size_of::<Node>()).cast();
+            let scratch = &mut g!().scratch;
+            (*node).level = u32::try_from(level.index()).unwrap_or(0);
+            let n = clean(source, scratch, MAX_SOURCE_CHARS);
+            copy(&mut (*node).source, scratch, n);
+            (*node).source_len = u32::try_from(n).unwrap_or(0);
+            let n = clean(text, scratch, MAX_CHARS);
+            if n == 0 {
+                sys::free(node.cast());
+                return log3(b"ignored a message with no visible text", b"", b"");
+            }
+            copy(&mut (*node).text, scratch, n);
+            (*node).text_len = u32::try_from(n).unwrap_or(0);
+            sys::dispatch_async_f(&raw const sys::_dispatch_main_q, node.cast(), on_show);
+        }
+        _ => log3(MALFORMED, b"", b""),
+    }
+}
+
+/// The first `n` bytes of `src` into `dst`, where both have them.
+fn copy(dst: &mut [u8], src: &[u8], n: usize) {
+    if let (Some(dst), Some(src)) = (dst.get_mut(..n), src.get(..n)) {
+        dst.copy_from_slice(src);
+    }
+}
+
+/// Main queue. Queues the message; plays it now if the strip is idle.
+extern "C" fn on_show(context: *mut c_void) {
+    // SAFETY: main thread; `context` is the node process_line allocated and gave away.
+    unsafe {
+        let node: *mut Node = context.cast();
+        match g!().tail.as_mut() {
+            Some(tail) => tail.next = node,
+            None => g!().head = node,
+        }
+        g!().tail = node;
+        g!().qlen += 1;
+        if g!().now.is_null() {
+            start_next(); // draws a first frame, so the panel never shows a stale one
+            msg!(g!().panel, OrderFrontRegardless);
+        } else {
+            gpu::atlas_build(); // the counter at the right changed
+            draw_now();
+        }
+    }
+}
+
+/// Layer changes between `tx_begin` and `tx_commit` land at once, not animated.
+pub unsafe fn tx_begin() {
+    msg!(class(C::CATransaction), Begin);
+    msg!(class(C::CATransaction), SetDisableActions, 1usize);
+}
+
+pub unsafe fn tx_commit() {
+    msg!(class(C::CATransaction), Commit);
+}
+
+/// A CFNumber, owned by the caller.
+unsafe fn cfnum(value: f64) -> Id {
+    sys::CFNumberCreate(null_mut(), NUMBER_DOUBLE, (&raw const value).cast())
+}
+
+/// A linear CABasicAnimation. The caller sets the model value to `to`, so nothing snaps
+/// back when it ends.
+unsafe fn animate(layer: Id, key_path: Id, from: f64, to: f64, secs: f64) {
+    let animation = msg!(class(C::CABasicAnimation), AnimationWithKeyPath, key_path);
+    let (from, to) = (cfnum(from), cfnum(to));
+    msg!(animation, SetFromValue, from);
+    msg!(animation, SetToValue, to);
+    sys::CFRelease(from);
+    sys::CFRelease(to);
+    msgf!(animation, SetDuration, [secs]);
+    msg!(layer, AddAnimation, animation, key_path); // keyed by its path: a new one replaces the old
+}
+
+/// `leg_end` fires after `secs`, unless something bumps the generation first.
+unsafe fn timer(secs: f64) {
+    // Truncation intended: whole nanoseconds of a duration that is seconds long.
+    let when = sys::dispatch_time(0, (secs * 1e9) as i64);
+    g!().generation += 1;
+    sys::dispatch_after_f(
+        when,
+        &raw const sys::_dispatch_main_q,
+        g!().generation as *mut c_void,
+        leg_end,
+    );
+}
+
+/// Hands the current leg to the window server and sets a timer for its end.
+unsafe fn leg_begin() {
+    let Some(&leg) = g!().legs.get(g!().leg) else { return };
+    tx_begin();
+    msgf!(g!().text, SetPosition, [leg.to, 0.0]);
+    if leg.from != leg.to {
+        animate(g!().text, g!().kp_x, leg.from, leg.to, leg.secs); // a rest moves nothing: only the timer runs
+    }
+    tx_commit();
+    timer(leg.secs);
+}
+
+/// Main queue, when a leg or the fade-out is due to end.
+/// Advances the playhead: next leg, next message, or fade the strip out when dry.
+extern "C" fn leg_end(context: *mut c_void) {
+    // SAFETY: main thread; `context` is a generation number, never dereferenced.
+    unsafe {
+        if context as usize != g!().generation {
+            return; // stale: a click or a new message got there first
+        }
+        let now = g!().now;
+        if now.is_null() {
+            return hide(); // the fade-out has run its course
+        }
+        if g!().leg + 1 < g!().nlegs {
+            g!().leg += 1;
+            return leg_begin();
+        }
+        sys::free(now.cast()); // the message has played out
+        g!().now = null_mut();
+        if start_next() {
+            return;
+        }
+        tx_begin(); // queue dry: fade the whole strip, then hide
+        msgf!(g!().layer, SetOpacity, [0.0f32]);
+        animate(g!().layer, g!().kp_opacity, 1.0, 0.0, FADE_SECS);
+        tx_commit();
+        timer(FADE_SECS);
+    }
+}
+
+/// True when a queued message became the one on screen, drawn and moving.
+unsafe fn start_next() -> bool {
+    let Some(node) = g!().head.as_mut() else { return false };
+    g!().head = node.next;
+    if node.next.is_null() {
+        g!().tail = null_mut();
+    }
+    node.next = null_mut();
+    g!().qlen -= 1;
+    g!().now = node;
+    g!().level = usize::try_from(node.level).unwrap_or(0);
+    gpu::atlas_build();
+    let track_w = g!().w - g!().tag_w - END_W; // the track is what the tag and the counter leave
+    g!().nlegs = plan(g!().text_w, track_w, &mut g!().legs);
+    g!().leg = 0;
+
+    tx_begin(); // lay the track out for this tag's width
+    msg!(g!().layer, RemoveAllAnimations); // a fade-out may have been under way
+    msgf!(g!().layer, SetOpacity, [1.0f32]);
+    msg!(g!().text, RemoveAllAnimations);
+    msgf!(g!().track, SetFrame, [g!().tag_w, 0.0, track_w, HEIGHT]);
+    msgf!(g!().mask, SetFrame, [0.0, 0.0, track_w, HEIGHT]);
+    let fade = FADE / track_w;
+    let stops = [cfnum(0.0), cfnum(fade), cfnum(1.0 - fade), cfnum(1.0)];
+    let locations = sys::CFArrayCreate(null_mut(), stops.as_ptr(), 4, &raw const sys::kCFTypeArrayCallBacks);
+    for stop in stops {
+        sys::CFRelease(stop);
+    }
+    msg!(g!().mask, SetLocations, locations);
+    sys::CFRelease(locations);
+    tx_commit();
+    draw_now();
+    leg_begin();
+    true
+}
+
+/// Off screen now, every timer void, ready to show again.
+unsafe fn hide() {
+    g!().generation += 1;
+    msg!(g!().panel, OrderOut, 0usize);
+}
+
+/// One frame of the still strip to the Metal layer.
+unsafe fn draw_now() {
+    let drawable = msg!(g!().layer, NextDrawable);
+    if !drawable.is_null() {
+        gpu::frame(msg!(drawable, Texture), drawable);
+    }
+}
+
+/// -[BannerView acceptsFirstMouse:] a click lands though the panel is never key.
+extern "C" fn accepts_first_mouse(_this: Id, _cmd: Id, _event: Id) -> bool {
+    true
+}
+
+/// -[BannerView mouseDown:]
+extern "C" fn mouse_down(_this: Id, _cmd: Id, event: Id) {
+    // SAFETY: main thread, called by AppKit with a live NSEvent.
+    unsafe {
+        if g!().now.is_null() {
+            return;
+        }
+        let x = msgr!(event, LocationInWindow).0; // from the strip's left
+        if x >= g!().tag_w && x < g!().w - END_W {
+            // Where the window server has the text this instant: links are clickable
+            // where the eye sees them.
+            let shown = msg!(g!().text, PresentationLayer);
+            let text = if shown.is_null() { g!().text } else { shown };
+            let tx = x - g!().tag_w - msgr!(text, Position).0;
+            let links = g!().links.get(..g!().nlinks).unwrap_or(&[]);
+            if let Some(link) = links.iter().find(|l| tx >= l.x0 && tx < l.x1) {
+                let url = g!()
+                    .segbuf
+                    .get(link.url_off..link.url_off + link.url_len)
+                    .unwrap_or(&[]);
+                open_url(url);
+                return log3(b"opened a link by a click", b"", b"");
+            }
+        }
+        // In the log, so a message that vanished early can be told from one cut short by a bug.
+        log3(b"dismissed by a click", b"", b"");
+        sys::free(g!().now.cast());
+        g!().now = null_mut();
+        if !start_next() {
+            hide();
+        }
+    }
+}
+
+/// Only ever called with an http(s) URL banner_core::segments split out.
+unsafe fn open_url(url: &[u8]) {
+    let string = sys::CFStringCreateWithBytes(null_mut(), url.as_ptr(), url.len().cast_signed(), sys::UTF8, false);
+    if string.is_null() {
+        return;
+    }
+    let url = msg!(class(C::NSUrl), UrlWithString, string);
+    if url.is_null() {
+        log3(b"refused to open a link that is not a valid URL", b"", b"");
+    } else {
+        msg!(msg!(class(C::NSWorkspace), SharedWorkspace), OpenUrl, url);
+    }
+    sys::CFRelease(string);
 }

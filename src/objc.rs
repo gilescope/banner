@@ -4,7 +4,7 @@
 //! registers the method would. Each `msg!` is a `bl _objc_msgSend` whose operands say
 //! exactly which registers carry what, so the compiler puts the arguments straight there,
 //! keeps its own values out of everything the call may clobber, and takes the result from
-//! x0 (or d0-d3). That is the hand-written `MSG` macro of `../asm`, with the register
+//! x0 (or d0-d3). That is the hand-written `MSG` macro of the original assembly, with the register
 //! bookkeeping done by rustc instead of by eye.
 //!
 //! What stays unchecked: that the selector exists on the receiver and that the operands

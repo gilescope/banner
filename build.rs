@@ -1,4 +1,4 @@
-//! Compiles the Metal shader shared with `../asm` and names the frameworks to link.
+//! Compiles the Metal shader, embeds the font, and names the frameworks to link.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -20,9 +20,9 @@ fn run(cmd: &mut Command) {
 }
 
 fn main() {
-    let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR")).join("..");
+    let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
     let out = PathBuf::from(env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
-    let (shader, font) = (root.join("asm/strip.metal"), root.join("assets/AudiowideMono.ttf"));
+    let (shader, font) = (root.join("assets/strip.metal"), root.join("assets/AudiowideMono.ttf"));
     let (air, metallib) = (out.join("strip.air"), out.join("strip.metallib"));
     run(Command::new("xcrun")
         .args(["metal", "-mmacosx-version-min=14.0", "-O2", "-c"])
