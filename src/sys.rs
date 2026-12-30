@@ -55,7 +55,6 @@ unsafe extern "C" {
     pub fn accept(fd: c_int, addr: *mut c_void, len: *mut u32) -> c_int;
     pub fn setsockopt(fd: c_int, level: c_int, name: c_int, value: *const c_void, len: u32) -> c_int;
     pub fn calloc(count: usize, size: usize) -> *mut c_void;
-    pub fn malloc(size: usize) -> *mut c_void;
     pub fn free(p: *mut c_void);
     pub fn pthread_create(
         thread: *mut usize,

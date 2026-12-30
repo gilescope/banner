@@ -3,7 +3,7 @@
 //! change. The message row becomes the contents of a layer, and the window server moves
 //! that layer: this process draws no frames while a message scrolls.
 
-use crate::cli::{self, Args, die3};
+use crate::cli::{self, Args, calloc_or_die, die3};
 use crate::daemon::{tx_begin, tx_commit};
 use crate::objc::{self, C, class, msg, msgf};
 use crate::state::{Link, Node, g};
@@ -286,7 +286,7 @@ pub unsafe fn atlas_build() {
     let row = ceil(HEIGHT * scale);
     let h = 3 * row;
     g!().atlas_w = w;
-    let data = sys::calloc(1, w * h * 4);
+    let data = calloc_or_die(1, w * h * 4, b"the atlas bitmap").as_ptr();
     let space = sys::CGColorSpaceCreateWithName(sys::kCGColorSpaceSRGB);
     let context = sys::CGBitmapContextCreate(data, w, h, 8, w * 4, space, BITMAP_BGRA);
     sys::CGColorSpaceRelease(space);
@@ -399,7 +399,7 @@ pub unsafe fn snap(mut args: Args) -> ! {
     text_init();
     (g!().w, g!().scale) = (1512.0, 2.0);
 
-    let node: *mut Node = sys::calloc(1, size_of::<Node>()).cast();
+    let node: *mut Node = calloc_or_die(1, size_of::<Node>(), b"a snap message node").as_ptr().cast();
     g!().level = say.level.index();
     let scratch = &mut g!().line;
     let n = clean(cli::default_source(say.from), scratch, MAX_SOURCE_CHARS);
@@ -422,7 +422,7 @@ pub unsafe fn snap(mut args: Args) -> ! {
     let texture = msg!(g!().device, NewTextureWithDescriptor, descriptor);
     frame(texture, null_mut());
 
-    let pixels = sys::malloc(w * h * 4);
+    let pixels = calloc_or_die(1, w * h * 4, b"the snap pixel buffer").as_ptr();
     let region = [0, 0, 0, w, h, 1];
     msg!(texture, GetBytes, pixels, w * 4, region.as_ptr(), 0usize);
     let space = sys::CGColorSpaceCreateWithName(sys::kCGColorSpaceSRGB);

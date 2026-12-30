@@ -13,6 +13,7 @@
 use crate::state::Global;
 use crate::sys::{self, Id};
 use core::ffi::CStr;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Declares the slots: an index per name, and the name table they are resolved from.
 macro_rules! slots {
@@ -21,6 +22,11 @@ macro_rules! slots {
         #[allow(clippy::enum_variant_names, clippy::upper_case_acronyms)]
         pub enum $kind { $($variant,)* }
         const $names: &[&CStr] = &[$($name,)*];
+        // Compile-time check: one name per variant, so `sel()`/`class()` can index safely.
+        const _: () = {
+            let variants = [$($kind::$variant,)*];
+            assert!(variants.len() == $names.len(), "slot count mismatch");
+        };
     };
 }
 
@@ -77,6 +83,7 @@ slots! { C, CLASS_NAMES:
 
 static SELS: Global<[Id; SEL_NAMES.len()]> = Global::zeroed();
 static CLASSES: Global<[Id; CLASS_NAMES.len()]> = Global::zeroed();
+static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 /// Resolves every slot. Call once, before the first send.
 pub unsafe fn init() {
@@ -89,11 +96,13 @@ pub unsafe fn init() {
             crate::cli::die3(b"Objective-C class not found: ", name.to_bytes(), b"", 1);
         }
     }
+    INITIALIZED.store(true, Ordering::Relaxed);
 }
 
 /// The registered selector: one load.
 #[inline(always)]
 pub fn sel(s: S) -> Id {
+    debug_assert!(INITIALIZED.load(Ordering::Relaxed), "objc::init() not called");
     // SAFETY: `s as usize` is a discriminant of S, and SELS has one slot per variant.
     // The cast is the fieldless enum's own index, not a numeric conversion.
     unsafe { *(*SELS.get()).get_unchecked(s as usize) }
@@ -102,6 +111,7 @@ pub fn sel(s: S) -> Id {
 /// The class object: one load.
 #[inline(always)]
 pub fn class(c: C) -> Id {
+    debug_assert!(INITIALIZED.load(Ordering::Relaxed), "objc::init() not called");
     // SAFETY: as `sel`.
     unsafe { *(*CLASSES.get()).get_unchecked(c as usize) }
 }
