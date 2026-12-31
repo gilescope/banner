@@ -18,6 +18,9 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+#[cfg(test)]
+mod safety;
+
 /// Points per second: scrolling in, crawling a long message, resting text read, leaving.
 const SCROLL_SPEED: f64 = 420.0;
 const READ_SPEED: f64 = 170.0;
@@ -77,7 +80,7 @@ fn is_separator(cp: u32) -> bool {
 /// Collapses every run of whitespace and control characters to one space, trims both
 /// ends, and caps the result at `max_chars` characters, the last an ellipsis when cut.
 /// Returns the bytes written. `out` needs `input.len() + 3` bytes; a shorter one loses
-/// the tail.
+/// the tail. A zero `max_chars` returns zero without writing to `out`.
 pub fn clean(input: &[u8], out: &mut [u8], max_chars: usize) -> usize {
     if max_chars == 0 {
         return 0;
@@ -660,6 +663,9 @@ mod tests {
     #[test]
     fn sanitise_strips_controls_and_caps_length() {
         assert_eq!(cleaned(b"x", 0), b"");
+        let mut out = [0xAA; 4];
+        assert_eq!(clean(b"x", &mut out, 0), 0);
+        assert_eq!(out, [0xAA; 4]);
         assert_eq!(cleaned(b"a\x1b[31mb", 32), b"a [31mb");
         assert_eq!(cleaned(b"x\n\ty", 400), b"x y");
         assert_eq!(cleaned(b"  lead and  trail \r\n", 400), b"lead and trail");
