@@ -1,5 +1,5 @@
-//! Every global, in one struct. One writer for all of it: the main thread. The socket
-//! thread's buffers live in their own statics below; the client is single-threaded.
+//! One writer for all global state: the main thread. The socket thread's buffers live in
+//! their own statics below; the client is single-threaded.
 
 use crate::sys::Id;
 use banner_core::{Leg, Seg};
@@ -43,6 +43,18 @@ impl<T> Global<T> {
     }
 }
 
+const SOURCE_CAPACITY: usize = 136;
+const TEXT_CAPACITY: usize = 1608;
+
+// Buffer sizes must hold max_chars * 4 (UTF-8 worst case) + 3 (ellipsis) + 1 (NUL from calloc).
+const _: () = {
+    assert!(
+        SOURCE_CAPACITY > banner_core::MAX_SOURCE_CHARS * 4 + 3,
+        "Node.source too small"
+    );
+    assert!(TEXT_CAPACITY > banner_core::MAX_CHARS * 4 + 3, "Node.text too small");
+};
+
 /// A queued message, calloc'd. `source` and `text` are sanitised, NUL-terminated UTF-8.
 #[repr(C)]
 pub struct Node {
@@ -50,15 +62,9 @@ pub struct Node {
     pub level: u32,
     pub source_len: u32,
     pub text_len: u32,
-    pub source: [u8; 136],
-    pub text: [u8; 1608],
+    pub source: [u8; SOURCE_CAPACITY],
+    pub text: [u8; TEXT_CAPACITY],
 }
-
-// Buffer sizes must hold max_chars * 4 (UTF-8 worst case) + 3 (ellipsis) + 1 (NUL from calloc).
-const _: () = {
-    assert!(136 >= banner_core::MAX_SOURCE_CHARS * 4 + 3 + 1, "Node.source too small");
-    assert!(1608 >= banner_core::MAX_CHARS * 4 + 3 + 1, "Node.text too small");
-};
 
 /// Where a link sits, in points from the text's left, and the URL a click on it opens.
 #[derive(Clone, Copy)]

@@ -79,6 +79,9 @@ fn is_separator(cp: u32) -> bool {
 /// Returns the bytes written. `out` needs `input.len() + 3` bytes; a shorter one loses
 /// the tail.
 pub fn clean(input: &[u8], out: &mut [u8], max_chars: usize) -> usize {
+    if max_chars == 0 {
+        return 0;
+    }
     let mut out = Out { buf: out, len: 0 };
     let last = max_chars.saturating_sub(1);
     let (mut count, mut cut, mut pending) = (0usize, 0usize, false);
@@ -656,6 +659,7 @@ mod tests {
 
     #[test]
     fn sanitise_strips_controls_and_caps_length() {
+        assert_eq!(cleaned(b"x", 0), b"");
         assert_eq!(cleaned(b"a\x1b[31mb", 32), b"a [31mb");
         assert_eq!(cleaned(b"x\n\ty", 400), b"x y");
         assert_eq!(cleaned(b"  lead and  trail \r\n", 400), b"lead and trail");

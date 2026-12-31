@@ -12,7 +12,7 @@
 use crate::cli::{calloc_or_die, die_errno, die3, log3, path_bytes};
 use crate::gpu::{self, END_W, FADE, HEIGHT};
 use crate::objc::{self, C, S, class, msg, msgf, msgr, sel};
-use crate::state::{Node, LINEBUF, SCRATCH, g};
+use crate::state::{LINEBUF, Node, SCRATCH, g};
 use crate::sys::{self, Id};
 use crate::{cli, sys::NUMBER_DOUBLE};
 use banner_core::{MAX_CHARS, MAX_SOURCE_CHARS, Request, clean, parse_request, plan};

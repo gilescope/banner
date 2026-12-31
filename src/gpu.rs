@@ -399,19 +399,27 @@ pub unsafe fn snap(mut args: Args) -> ! {
     text_init();
     (g!().w, g!().scale) = (1512.0, 2.0);
 
-    let node: *mut Node = calloc_or_die(1, size_of::<Node>(), b"a snap message node").as_ptr().cast();
+    let node: *mut Node = calloc_or_die(1, size_of::<Node>(), b"a snap message node")
+        .as_ptr()
+        .cast();
     g!().level = say.level.index();
     let scratch = &mut g!().line;
-    let n = clean(cli::default_source(say.from), scratch, MAX_SOURCE_CHARS);
-    if let (Some(dst), Some(src)) = ((*node).source.get_mut(..n), scratch.get(..n)) {
-        dst.copy_from_slice(src);
-        (*node).source_len = u32::try_from(n).unwrap_or(0);
-    }
-    let n = clean(g!().raw.get(..say.len).unwrap_or(&[]), scratch, MAX_CHARS);
-    if let (Some(dst), Some(src)) = ((*node).text.get_mut(..n), scratch.get(..n)) {
-        dst.copy_from_slice(src);
-        (*node).text_len = u32::try_from(n).unwrap_or(0);
-    }
+    let source = cli::default_source(say.from);
+    let n = clean(source, scratch, MAX_SOURCE_CHARS);
+    let (Some(dst), Some(src)) = ((*node).source.get_mut(..n), scratch.get(..n)) else {
+        sys::free(node.cast());
+        die3(b"source buffer too short", b"", b"", 1);
+    };
+    dst.copy_from_slice(src);
+    (*node).source_len = u32::try_from(n).unwrap_or(0);
+    let raw = g!().raw.get(..say.len).unwrap_or(&[]);
+    let n = clean(raw, scratch, MAX_CHARS);
+    let (Some(dst), Some(src)) = ((*node).text.get_mut(..n), scratch.get(..n)) else {
+        sys::free(node.cast());
+        die3(b"text buffer too short", b"", b"", 1);
+    };
+    dst.copy_from_slice(src);
+    (*node).text_len = u32::try_from(n).unwrap_or(0);
     g!().now = node;
     atlas_build();
     g!().text_x = REST_X;

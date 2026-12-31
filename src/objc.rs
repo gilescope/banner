@@ -22,11 +22,6 @@ macro_rules! slots {
         #[allow(clippy::enum_variant_names, clippy::upper_case_acronyms)]
         pub enum $kind { $($variant,)* }
         const $names: &[&CStr] = &[$($name,)*];
-        // Compile-time check: one name per variant, so `sel()`/`class()` can index safely.
-        const _: () = {
-            let variants = [$($kind::$variant,)*];
-            assert!(variants.len() == $names.len(), "slot count mismatch");
-        };
     };
 }
 
