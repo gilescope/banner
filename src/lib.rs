@@ -80,7 +80,7 @@ fn is_separator(cp: u32) -> bool {
 /// the tail.
 pub fn clean(input: &[u8], out: &mut [u8], max_chars: usize) -> usize {
     let mut out = Out { buf: out, len: 0 };
-    let last = max_chars.wrapping_sub(1);
+    let last = max_chars.saturating_sub(1);
     let (mut count, mut cut, mut pending) = (0usize, 0usize, false);
     let mut rest = input;
     while !rest.is_empty() {

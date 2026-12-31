@@ -7,8 +7,8 @@ use crate::state::g;
 use crate::sys::{self, SockAddrUn};
 use crate::{daemon, gpu};
 use banner_core::{CliError, Say, build_line, parse_say};
-use core::ffi::{CStr, c_char, c_int};
-use core::ptr::null;
+use core::ffi::{CStr, c_char, c_int, c_void};
+use core::ptr::{NonNull, null};
 
 const SOCKET_NAME: &[u8] = b"banner-asm.sock";
 const USAGE: &[u8] = b"Scroll a message across the top of the screen. URLs in it are clickable.
@@ -90,6 +90,18 @@ pub fn die_errno(what: &[u8], detail: &[u8]) -> ! {
     }
     // SAFETY: exit does not return.
     unsafe { sys::exit(1) }
+}
+
+/// `calloc`, or exit with a message if it returns null.
+///
+/// # Safety
+/// Same as `calloc`: the returned pointer must be freed with `free` (via `.as_ptr()`), and
+/// the caller must ensure the allocation size does not overflow.
+pub unsafe fn calloc_or_die(count: usize, size: usize, what: &[u8]) -> NonNull<c_void> {
+    match NonNull::new(sys::calloc(count, size)) {
+        Some(ptr) => ptr,
+        None => die3(b"out of memory allocating ", what, b"", 1),
+    }
 }
 
 fn env(name: &CStr) -> Option<&'static [u8]> {

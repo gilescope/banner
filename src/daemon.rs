@@ -9,10 +9,10 @@
 //! CABasicAnimation on the text layer plus one timer for its end, so between legs this
 //! process is asleep: no display link, no per-frame code, no frames of its own.
 
-use crate::cli::{die_errno, die3, log3, path_bytes};
+use crate::cli::{calloc_or_die, die_errno, die3, log3, path_bytes};
 use crate::gpu::{self, END_W, FADE, HEIGHT};
 use crate::objc::{self, C, S, class, msg, msgf, msgr, sel};
-use crate::state::{Node, g};
+use crate::state::{Node, LINEBUF, SCRATCH, g};
 use crate::sys::{self, Id};
 use crate::{cli, sys::NUMBER_DOUBLE};
 use banner_core::{MAX_CHARS, MAX_SOURCE_CHARS, Request, clean, parse_request, plan};
@@ -152,7 +152,7 @@ unsafe fn window_init() {
 
 /// The socket thread: one connection at a time, any number of lines each.
 extern "C" fn serve(arg: *mut c_void) -> *mut c_void {
-    // SAFETY: `arg` is the listening descriptor run() passed; linebuf and scratch are this
+    // SAFETY: `arg` is the listening descriptor run() passed; LINEBUF and SCRATCH are this
     // thread's alone.
     unsafe {
         let listener = arg as usize as c_int; // narrowing back the int that rode in the pointer
@@ -167,7 +167,7 @@ extern "C" fn serve(arg: *mut c_void) -> *mut c_void {
             sys::setsockopt(fd, 0xffff, 0x1006, timeout.as_ptr().cast(), 16);
             let (mut len, mut overflowed, mut byte) = (0usize, false, 0u8);
             let flush = |len: &mut usize, overflowed: &mut bool| {
-                match g!().linebuf.get(..*len) {
+                match (*LINEBUF.get()).get(..*len) {
                     Some(line) if !*overflowed => process_line(line),
                     _ => log3(b"ignored a request longer than 8191 bytes", b"", b""),
                 }
@@ -176,7 +176,7 @@ extern "C" fn serve(arg: *mut c_void) -> *mut c_void {
             while sys::read(fd, (&raw mut byte).cast(), 1) == 1 {
                 if byte == b'\n' {
                     flush(&mut len, &mut overflowed);
-                } else if let Some(slot) = g!().linebuf.get_mut(len).filter(|_| len < 8191) {
+                } else if let Some(slot) = (*LINEBUF.get()).get_mut(len).filter(|_| len < 8191) {
                     *slot = byte;
                     len += 1;
                 } else {
@@ -208,18 +208,24 @@ unsafe fn process_line(line: &[u8]) {
     match parse_request(line) {
         Request::Quit => sys::exit(0),
         Request::Show { level, source, text } if utf8_ok(source) && utf8_ok(text) => {
-            let node: *mut Node = sys::calloc(1, size_of::<Node>()).cast();
-            let scratch = &mut g!().scratch;
+            let node: *mut Node = calloc_or_die(1, size_of::<Node>(), b"a message node").as_ptr().cast();
+            let scratch = &mut *SCRATCH.get();
             (*node).level = u32::try_from(level.index()).unwrap_or(0);
             let n = clean(source, scratch, MAX_SOURCE_CHARS);
-            copy(&mut (*node).source, scratch, n);
+            if copy(&mut (*node).source, scratch, n).is_err() {
+                sys::free(node.cast());
+                return log3(b"source buffer too short", b"", b"");
+            }
             (*node).source_len = u32::try_from(n).unwrap_or(0);
             let n = clean(text, scratch, MAX_CHARS);
             if n == 0 {
                 sys::free(node.cast());
                 return log3(b"ignored a message with no visible text", b"", b"");
             }
-            copy(&mut (*node).text, scratch, n);
+            if copy(&mut (*node).text, scratch, n).is_err() {
+                sys::free(node.cast());
+                return log3(b"text buffer too short", b"", b"");
+            }
             (*node).text_len = u32::try_from(n).unwrap_or(0);
             sys::dispatch_async_f(&raw const sys::_dispatch_main_q, node.cast(), on_show);
         }
@@ -227,10 +233,14 @@ unsafe fn process_line(line: &[u8]) {
     }
 }
 
-/// The first `n` bytes of `src` into `dst`, where both have them.
-fn copy(dst: &mut [u8], src: &[u8], n: usize) {
-    if let (Some(dst), Some(src)) = (dst.get_mut(..n), src.get(..n)) {
-        dst.copy_from_slice(src);
+/// The first `n` bytes of `src` into `dst`. Returns `Err` if either buffer is too short.
+fn copy(dst: &mut [u8], src: &[u8], n: usize) -> Result<(), ()> {
+    match (dst.get_mut(..n), src.get(..n)) {
+        (Some(dst), Some(src)) => {
+            dst.copy_from_slice(src);
+            Ok(())
+        }
+        _ => Err(()),
     }
 }
 

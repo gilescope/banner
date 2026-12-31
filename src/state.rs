@@ -1,5 +1,5 @@
-//! Every global, in one struct. One writer for all of it: the main thread (`linebuf` and
-//! `scratch` belong to the socket thread; the client is single-threaded).
+//! Every global, in one struct. One writer for all of it: the main thread. The socket
+//! thread's buffers live in their own statics below; the client is single-threaded.
 
 use crate::sys::Id;
 use banner_core::{Leg, Seg};
@@ -9,18 +9,35 @@ use core::mem::MaybeUninit;
 /// A global the program promises to touch from one thread at a time.
 pub struct Global<T>(UnsafeCell<T>);
 
-// SAFETY: not enforced by the type. Each Global is documented with the one thread that
-// uses it, and the program keeps to that, exactly as the assembly did with its .bss.
-unsafe impl<T> Sync for Global<T> {}
+/// Types that are safe to share via `Global<T>` and can be all-zero initialized.
+///
+/// Each impl is a review: all-zero is a valid value for the type (integers, floats,
+/// bools, raw pointers, and arrays and structs of those — not `NonNull`, references, or
+/// enums without a zero discriminant), and access through `UnsafeCell` from a single
+/// thread (or with external synchronization) is sound.
+///
+/// # Safety
+/// Implementors must guarantee both all-zero validity and that access through `Global`
+/// is confined to one thread at a time, or externally synchronized.
+pub unsafe trait Shareable {}
+unsafe impl<const N: usize> Shareable for [u8; N] {}
+unsafe impl<const N: usize> Shareable for [Id; N] {}
+unsafe impl Shareable for State {}
 
-impl<T> Global<T> {
+// SAFETY: `T: Shareable` ensures the type was reviewed for safe sharing and all-zero
+// initialization. Each Global is still documented with the one thread that uses it, and
+// the program keeps to that, exactly as the assembly did with its .bss.
+unsafe impl<T: Shareable> Sync for Global<T> {}
+
+impl<T: Shareable> Global<T> {
     /// All-zero, so the static lands in .bss and costs nothing on disk.
     pub const fn zeroed() -> Global<T> {
-        // SAFETY: only instantiated with types for which all-zero is a valid value:
-        // integers, floats, bools, raw pointers, and arrays and structs of those.
+        // SAFETY: `T: Shareable` ensures all-zero is a valid value for `T`.
         Global(UnsafeCell::new(unsafe { MaybeUninit::zeroed().assume_init() }))
     }
+}
 
+impl<T> Global<T> {
     pub const fn get(&self) -> *mut T {
         self.0.get()
     }
@@ -36,6 +53,12 @@ pub struct Node {
     pub source: [u8; 136],
     pub text: [u8; 1608],
 }
+
+// Buffer sizes must hold max_chars * 4 (UTF-8 worst case) + 3 (ellipsis) + 1 (NUL from calloc).
+const _: () = {
+    assert!(136 >= banner_core::MAX_SOURCE_CHARS * 4 + 3 + 1, "Node.source too small");
+    assert!(1608 >= banner_core::MAX_CHARS * 4 + 3 + 1, "Node.text too small");
+};
 
 /// Where a link sits, in points from the text's left, and the URL a click on it opens.
 #[derive(Clone, Copy)]
@@ -55,10 +78,6 @@ pub struct State {
     pub raw: [u8; 65536],
     /// One request line.
     pub line: [u8; 72000],
-    /// Socket thread: the line being read.
-    pub linebuf: [u8; 8192],
-    /// Socket thread: sanitised output.
-    pub scratch: [u8; 8200],
 
     pub device: Id,
     pub cmdq: Id,
@@ -117,6 +136,11 @@ pub struct State {
 }
 
 pub static G: Global<State> = Global::zeroed();
+
+/// Socket thread: the line being read.
+pub static LINEBUF: Global<[u8; 8192]> = Global::zeroed();
+/// Socket thread: sanitised output.
+pub static SCRATCH: Global<[u8; 8200]> = Global::zeroed();
 
 /// The state, as a place: `g!().field`. Never held as a reference across a call.
 macro_rules! g {
