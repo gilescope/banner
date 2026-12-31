@@ -47,6 +47,7 @@ const SOURCE_CAPACITY: usize = 136;
 const TEXT_CAPACITY: usize = 1608;
 
 // Buffer sizes must hold max_chars * 4 (UTF-8 worst case) + 3 (ellipsis) + 1 (NUL from calloc).
+// The strict `>` comparison includes that final NUL byte.
 const _: () = {
     assert!(
         SOURCE_CAPACITY > banner_core::MAX_SOURCE_CHARS * 4 + 3,

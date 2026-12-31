@@ -21,6 +21,7 @@ mod cli;
 mod daemon;
 mod gpu;
 mod objc;
+mod safety;
 mod state;
 mod sys;
 

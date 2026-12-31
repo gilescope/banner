@@ -12,6 +12,7 @@
 use crate::cli::{calloc_or_die, die_errno, die3, log3, path_bytes};
 use crate::gpu::{self, END_W, FADE, HEIGHT};
 use crate::objc::{self, C, S, class, msg, msgf, msgr, sel};
+use crate::safety::copy_exact;
 use crate::state::{LINEBUF, Node, SCRATCH, g};
 use crate::sys::{self, Id};
 use crate::{cli, sys::NUMBER_DOUBLE};
@@ -212,7 +213,7 @@ unsafe fn process_line(line: &[u8]) {
             let scratch = &mut *SCRATCH.get();
             (*node).level = u32::try_from(level.index()).unwrap_or(0);
             let n = clean(source, scratch, MAX_SOURCE_CHARS);
-            if copy(&mut (*node).source, scratch, n).is_err() {
+            if copy_exact(&mut (*node).source, scratch, n).is_err() {
                 sys::free(node.cast());
                 return log3(b"source buffer too short", b"", b"");
             }
@@ -222,7 +223,7 @@ unsafe fn process_line(line: &[u8]) {
                 sys::free(node.cast());
                 return log3(b"ignored a message with no visible text", b"", b"");
             }
-            if copy(&mut (*node).text, scratch, n).is_err() {
+            if copy_exact(&mut (*node).text, scratch, n).is_err() {
                 sys::free(node.cast());
                 return log3(b"text buffer too short", b"", b"");
             }
@@ -230,17 +231,6 @@ unsafe fn process_line(line: &[u8]) {
             sys::dispatch_async_f(&raw const sys::_dispatch_main_q, node.cast(), on_show);
         }
         _ => log3(MALFORMED, b"", b""),
-    }
-}
-
-/// The first `n` bytes of `src` into `dst`. Returns `Err` if either buffer is too short.
-fn copy(dst: &mut [u8], src: &[u8], n: usize) -> Result<(), ()> {
-    match (dst.get_mut(..n), src.get(..n)) {
-        (Some(dst), Some(src)) => {
-            dst.copy_from_slice(src);
-            Ok(())
-        }
-        _ => Err(()),
     }
 }
 

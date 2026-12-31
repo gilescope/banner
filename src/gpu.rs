@@ -6,6 +6,7 @@
 use crate::cli::{self, Args, calloc_or_die, die3};
 use crate::daemon::{tx_begin, tx_commit};
 use crate::objc::{self, C, class, msg, msgf};
+use crate::safety::{allocation_size, copy_exact};
 use crate::state::{Link, Node, g};
 use crate::sys::{self, BITMAP_BGRA, Id, NUMBER_DOUBLE, NUMBER_SINT32, Range, Rect, UTF8};
 use banner_core::{Level, MAX_CHARS, MAX_SOURCE_CHARS, REST_X, clean, end_label, segments};
@@ -286,9 +287,15 @@ pub unsafe fn atlas_build() {
     let row = ceil(HEIGHT * scale);
     let h = 3 * row;
     g!().atlas_w = w;
-    let data = calloc_or_die(1, w * h * 4, b"the atlas bitmap").as_ptr();
+    let Some(buffer_len) = allocation_size(w, h) else {
+        die(b"image dimensions are too large");
+    };
+    let Some(row_bytes) = w.checked_mul(4) else {
+        die(b"image dimensions are too large");
+    };
+    let data = calloc_or_die(1, buffer_len, b"the atlas bitmap").as_ptr();
     let space = sys::CGColorSpaceCreateWithName(sys::kCGColorSpaceSRGB);
-    let context = sys::CGBitmapContextCreate(data, w, h, 8, w * 4, space, BITMAP_BGRA);
+    let context = sys::CGBitmapContextCreate(data, w, h, 8, row_bytes, space, BITMAP_BGRA);
     sys::CGColorSpaceRelease(space);
     sys::CGContextScaleCTM(context, scale, scale);
     draw_row(context, tag, tag_m, 2.0 * HEIGHT);
@@ -301,7 +308,7 @@ pub unsafe fn atlas_build() {
     let descriptor = msg!(class(C::MTLTextureDescriptor), Tex2DDesc, BGRA8, w, h, 0usize);
     g!().atlas = msg!(g!().device, NewTextureWithDescriptor, descriptor);
     let region = [0, 0, 0, w, h, 1]; // MTLRegion { origin; size }, passed by reference
-    msg!(g!().atlas, ReplaceRegion, region.as_ptr(), 0usize, data, w * 4);
+    msg!(g!().atlas, ReplaceRegion, region.as_ptr(), 0usize, data, row_bytes);
 
     if g!().live {
         // The message row, cropped out, is the text layer's contents.
@@ -406,19 +413,17 @@ pub unsafe fn snap(mut args: Args) -> ! {
     let scratch = &mut g!().line;
     let source = cli::default_source(say.from);
     let n = clean(source, scratch, MAX_SOURCE_CHARS);
-    let (Some(dst), Some(src)) = ((*node).source.get_mut(..n), scratch.get(..n)) else {
+    if copy_exact(&mut (*node).source, scratch, n).is_err() {
         sys::free(node.cast());
         die3(b"source buffer too short", b"", b"", 1);
-    };
-    dst.copy_from_slice(src);
+    }
     (*node).source_len = u32::try_from(n).unwrap_or(0);
     let raw = g!().raw.get(..say.len).unwrap_or(&[]);
     let n = clean(raw, scratch, MAX_CHARS);
-    let (Some(dst), Some(src)) = ((*node).text.get_mut(..n), scratch.get(..n)) else {
+    if copy_exact(&mut (*node).text, scratch, n).is_err() {
         sys::free(node.cast());
         die3(b"text buffer too short", b"", b"", 1);
-    };
-    dst.copy_from_slice(src);
+    }
     (*node).text_len = u32::try_from(n).unwrap_or(0);
     g!().now = node;
     atlas_build();
@@ -430,11 +435,18 @@ pub unsafe fn snap(mut args: Args) -> ! {
     let texture = msg!(g!().device, NewTextureWithDescriptor, descriptor);
     frame(texture, null_mut());
 
-    let pixels = calloc_or_die(1, w * h * 4, b"the snap pixel buffer").as_ptr();
+    let Some(buffer_len) = allocation_size(w, h) else {
+        die(b"image dimensions are too large");
+    };
+    let Some(row_bytes) = w.checked_mul(4) else {
+        die(b"image dimensions are too large");
+    };
+    let pixels = calloc_or_die(1, buffer_len, b"the snap pixel buffer").as_ptr();
     let region = [0, 0, 0, w, h, 1];
-    msg!(texture, GetBytes, pixels, w * 4, region.as_ptr(), 0usize);
+    msg!(texture, GetBytes, pixels, row_bytes, region.as_ptr(), 0usize);
     let space = sys::CGColorSpaceCreateWithName(sys::kCGColorSpaceSRGB);
-    let image = sys::CGBitmapContextCreateImage(sys::CGBitmapContextCreate(pixels, w, h, 8, w * 4, space, BITMAP_BGRA));
+    let bitmap = sys::CGBitmapContextCreate(pixels, w, h, 8, row_bytes, space, BITMAP_BGRA);
+    let image = sys::CGBitmapContextCreateImage(bitmap);
     let url = sys::CFURLCreateFromFileSystemRepresentation(null_mut(), path.as_ptr(), path.len().cast_signed(), false);
     let destination = sys::CGImageDestinationCreateWithURL(url, cfstr(c"public.png"), 1, null_mut());
     if !destination.is_null() {
